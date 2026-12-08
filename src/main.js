@@ -35,6 +35,7 @@ load();
 window.game = new SceneManager(renderer, camera, stage);
 window.game.start(state.started ? LockerScene : SelectScene);
 window.game.run();
+document.fonts?.ready.then(() => window.game.resize());
 
 // A saved online account is picked up in the background: the game never waits
 // for the network before its first frame, and works exactly the same without it.
