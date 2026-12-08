@@ -1,6 +1,6 @@
 {
   "name": "Rakhtkan",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "entry": "index.html",
   "engine": "three 0.185.0",
   "orientation": "any"
