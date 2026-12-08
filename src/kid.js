@@ -1,1047 +1,302 @@
-// The kid himself: a chibi footballer built out of primitives, plus the small
-// pose engine that makes him breathe, blink, eat, wash, juggle and sleep.
-//
-// Everything here is geometry and code — no model files, no textures to load —
-// so he loads instantly and looks the same on every phone.
-
+// The player's rig keeps the same poses as the locker, with independently
+// fitted clothing, limbs and facial features as the player grows.
 import * as THREE from 'three';
+import { createFootball } from './football.js';
+import { defaultEquipment, growthAtLevel, playerProportions } from './playerAppearance.js';
+import { buildFace, buildHair } from './playerFace.js';
+import { buildBoot, buildGlasses, jerseyTexture } from './playerGear.js';
+import { disposeSceneGraph } from './scene.js';
+import {
+  TAU, addMesh, canvasTexture, ellipsoid, mixColor, pathMesh, profileGeometry, surface
+} from './playerGeometry.js';
 
 const HALF_PI = Math.PI / 2;
-const TAU = Math.PI * 2;
-const HEAD_Y = 0.80;
-const HIP_Y = 1.41;
+const CHILD_HIP = 1.22;
 
-function hex(value) {
-  return '#' + value.toString(16).padStart(6, '0');
+const JERSEY = [
+  [0.039, 0.460, 0.283, 0.004], [0.078, 0.471, 0.284, -0.002],
+  [0.268, 0.423, 0.270, -0.010], [0.499, 0.450, 0.272, -0.010],
+  [0.723, 0.523, 0.292, 0.005], [0.880, 0.530, 0.267, -0.006],
+  [0.981, 0.409, 0.223, -0.008], [1.072, 0.229, 0.182, 0.003],
+  [1.097, 0.181, 0.161, 0.005]
+];
+
+const SHORT_LEG = [
+  [-0.450, 0.235, 0.216, 0.014], [-0.402, 0.232, 0.218, 0.014],
+  [-0.181, 0.222, 0.232, 0.010], [-0.020, 0.233, 0.235, -0.008],
+  [0.048, 0.212, 0.208, -0.012]
+];
+
+const SHORT_WAIST = [
+  [-0.24, 0.183, 0.121, 0.04], [-0.17, 0.321, 0.195, 0.014],
+  [-0.08, 0.432, 0.239, 0.002], [0.0, 0.441, 0.256, -0.006],
+  [0.072, 0.444, 0.258, -0.008]
+];
+
+const SLEEVE = [
+  [-0.243, 0.155, 0.167, 0], [-0.194, 0.169, 0.183, 0],
+  [-0.036, 0.181, 0.195, -0.003], [0.084, 0.142, 0.156, -0.006],
+  [0.147, 0.095, 0.105, -0.009], [0.178, 0.006, 0.007, -0.003]
+];
+
+const smoothstep = (min, max, value) => THREE.MathUtils.smoothstep(value, min, max);
+
+function buildArm(trunk, side, materials) {
+  const shoulder = new THREE.Group();
+  shoulder.position.set(side * 0.478, 0.850, -0.012);
+  trunk.add(shoulder);
+
+  addMesh(shoulder, profileGeometry(SLEEVE, { rows: 18, columns: 22 }), materials.sleeve);
+  addMesh(shoulder, new THREE.CylinderGeometry(0.166, 0.161, 0.057, 22), materials.trim, 0, -0.203);
+  addMesh(shoulder, new THREE.CylinderGeometry(0.164, 0.162, 0.022, 22), materials.accent, 0, -0.236);
+  ellipsoid(shoulder, materials.skin, [0, -0.293, 0], [0.121, 0.212, 0.125]);
+
+  const elbow = new THREE.Group();
+  elbow.position.y = -0.408;
+  shoulder.add(elbow);
+  ellipsoid(elbow, materials.skin, [0, -0.126, 0], [0.104, 0.224, 0.108]);
+  const hand = ellipsoid(elbow, materials.skin, [0, -0.343, 0.009], [0.092, 0.128, 0.066]);
+  hand.rotation.z = side * 0.14;
+  ellipsoid(elbow, materials.skin, [-side * 0.079, -0.335, 0.029], [0.048, 0.078, 0.045]).rotation.z = -side * 0.3;
+  return { shoulder, elbow };
 }
 
-function surface(color, extra = {}) {
-  return new THREE.MeshStandardMaterial({
-    color,
-    roughness: 0.62,
-    metalness: 0.02,
-    ...extra
-  });
+function buildLeg(body, side, materials) {
+  const hip = new THREE.Group();
+  body.add(hip);
+  const leg = new THREE.Group();
+  hip.add(leg);
+  ellipsoid(leg, materials.skin, [0, -0.570, 0.003], [0.154, 0.278, 0.146]);
+
+  const shorts = new THREE.Group();
+  leg.add(shorts);
+  const pigment = new THREE.Color();
+  addMesh(shorts, profileGeometry(SHORT_LEG, {
+    rows: 21,
+    columns: 26,
+    tint: (v, angle) => pigment.setScalar(0.79 + 0.18 * v + 0.075 * Math.cos(angle * 5 + v * 4))
+  }), materials.shorts);
+  pathMesh(shorts, materials.trim, [[side * 0.194, 0.023, 0.104], [side * 0.214, -0.097, 0.092],
+    [side * 0.206, -0.261, 0.112], [side * 0.211, -0.417, 0.108]], 0.021);
+
+  ellipsoid(leg, materials.sock, [0, -0.939, -0.009], [0.142, 0.295, 0.153]);
+  addMesh(leg, new THREE.CylinderGeometry(0.144, 0.149, 0.047, 22), materials.trim, 0, -0.754);
+  addMesh(leg, new THREE.CylinderGeometry(0.149, 0.151, 0.029, 22), materials.accent, 0, -0.803);
+
+  const foot = new THREE.Group();
+  hip.add(foot);
+  const boot = buildBoot(foot, side);
+  return { side, hip, leg, foot, boot };
 }
 
-function canvasTexture(size, draw) {
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  draw(canvas.getContext('2d'), size);
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  return texture;
-}
-
-/// Shirt pattern for a look or a shop kit: upright stripes or horizontal hoops.
-/// Returns null for a plain shirt, which needs no texture at all.
-function kitTexture(src) {
-  if (src.kitStyle !== 'stripes' && src.kitStyle !== 'hoops') return null;
-  const texture = canvasTexture(64, (ctx, size) => {
-    ctx.fillStyle = hex(src.kit);
-    ctx.fillRect(0, 0, size, size);
-    ctx.fillStyle = hex(src.accent);
-    for (let i = 0; i < 4; i++) {
-      if (src.kitStyle === 'stripes') ctx.fillRect(i * 16, 0, 8, size);
-      else ctx.fillRect(0, i * 16, size, 8);
-    }
-  });
-  texture.wrapS = THREE.RepeatWrapping;
-  texture.wrapT = THREE.RepeatWrapping;
-  return texture;
-}
-
-/// Frees the meshes inside a group that gets rebuilt (hair, glasses). Geometry
-/// always goes; materials only when the caller made them just for this group.
-function clearGroup(group, withMaterials = false) {
-  for (const child of group.children) {
-    child.geometry?.dispose();
-    if (withMaterials) child.material?.dispose();
-  }
-  group.clear();
-}
-
-/// A five-pointed star outline, point up, as flat [x, y] pairs.
-function starPoints(outer, inner) {
-  const points = [];
-  for (let i = 0; i < 10; i++) {
-    const angle = Math.PI / 2 + (i * Math.PI) / 5;
-    const radius = i % 2 === 0 ? outer : inner;
-    points.push([Math.cos(angle) * radius, Math.sin(angle) * radius]);
-  }
-  return points;
-}
-
-function starShape(outer, inner) {
-  const shape = new THREE.Shape();
-  starPoints(outer, inner).forEach(([x, y], index) => {
-    if (index === 0) shape.moveTo(x, y);
-    else shape.lineTo(x, y);
-  });
-  shape.closePath();
-  return shape;
-}
-
-function starHole(outer, inner) {
-  const path = new THREE.Path();
-  starPoints(outer, inner).forEach(([x, y], index) => {
-    if (index === 0) path.moveTo(x, y);
-    else path.lineTo(x, y);
-  });
-  path.closePath();
-  return path;
-}
-
-function numberMaterial(text) {
-  const texture = canvasTexture(64, (ctx, size) => {
-    ctx.clearRect(0, 0, size, size);
-    ctx.font = '700 46px "Segoe UI", Tahoma, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.lineWidth = 7;
-    ctx.strokeStyle = 'rgba(24,30,38,0.5)';
-    ctx.strokeText(text, size / 2, size / 2 + 1);
-    ctx.fillStyle = '#f8fbff';
-    ctx.fillText(text, size / 2, size / 2 + 1);
-  });
-  return new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false });
-}
-
-const DEFAULT_BALL = { base: 0xfdfdfd, spot: 0x222833, pattern: 'spots' };
-
-/// Paints a ball's pattern onto its material, replacing the previous one.
-function paintBall(material, def) {
-  material.map?.dispose();
-  material.map = canvasTexture(128, (ctx, size) => {
-    ctx.fillStyle = hex(def.base);
-    ctx.fillRect(0, 0, size, size);
-    ctx.fillStyle = hex(def.spot);
-
-    if (def.pattern === 'bands') {
-      ctx.save();
-      ctx.translate(size / 2, size / 2);
-      ctx.rotate(-0.6);
-      for (let i = -4; i <= 4; i++) ctx.fillRect(-size, i * 26 - 6, size * 2, 12);
-      ctx.restore();
-    } else if (def.pattern === 'stars') {
-      const centers = [[0.22, 0.24], [0.72, 0.28], [0.48, 0.6], [0.18, 0.8], [0.84, 0.76]];
-      for (const [x, y] of centers) {
-        ctx.beginPath();
-        starPoints(size * 0.13, size * 0.055).forEach(([px, py], index) => {
-          const sx = x * size + px;
-          const sy = y * size - py;
-          if (index === 0) ctx.moveTo(sx, sy);
-          else ctx.lineTo(sx, sy);
-        });
-        ctx.closePath();
-        ctx.fill();
-      }
-    } else {
-      const spots = [[0.24, 0.22], [0.72, 0.3], [0.5, 0.62], [0.2, 0.78], [0.84, 0.74]];
-      for (const [x, y] of spots) {
-        ctx.beginPath();
-        ctx.arc(x * size, y * size, size * 0.105, 0, TAU);
-        ctx.fill();
-      }
-    }
-  });
-  material.needsUpdate = true;
-}
-
-function ballMaterial() {
-  const material = surface(0xffffff, { roughness: 0.5 });
-  paintBall(material, DEFAULT_BALL);
-  return material;
-}
-
-function zzzMaterial() {
-  const texture = canvasTexture(64, (ctx, size) => {
-    ctx.clearRect(0, 0, size, size);
-    ctx.font = '700 54px "Segoe UI", Tahoma, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#3f8fd6';
-    ctx.fillText('Z', size / 2, size / 2);
-  });
-  return new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false });
-}
-
-const smoothstep = (edge0, edge1, value) => {
-  const t = Math.min(1, Math.max(0, (value - edge0) / (edge1 - edge0)));
-  return t * t * (3 - 2 * t);
-};
-
-/// Mixes two colours given as 0x numbers. t = 0 gives a, t = 1 gives b.
-function mixHex(a, b, t) {
-  const ar = (a >> 16) & 0xff, ag = (a >> 8) & 0xff, ab = a & 0xff;
-  const br = (b >> 16) & 0xff, bg = (b >> 8) & 0xff, bb = b & 0xff;
-  const r = Math.round(ar + (br - ar) * t);
-  const g = Math.round(ag + (bg - ag) * t);
-  const bl = Math.round(ab + (bb - ab) * t);
-  return (r << 16) | (g << 8) | bl;
-}
-
-/// A canvas texture that need not be square, for the face decals.
-function faceTexture(width, height, draw) {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  draw(canvas.getContext('2d'), width, height);
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 4;
-  return texture;
-}
-
-/// A face feature drawn onto a canvas, bent to lie just proud of the head's
-/// ellipsoid the way a sticker would. The bulge keeps touching layers of
-/// decals from flickering against each other.
-const SKULL = { rx: 0.969, ry: 0.988, rz: 0.893 };
-
-function faceDecal(cx, cy, width, height, texture, bulge) {
-  const geometry = new THREE.PlaneGeometry(width, height, 18, 14);
-  const position = geometry.attributes.position;
-  for (let i = 0; i < position.count; i++) {
-    const gx = cx + position.getX(i);
-    const gy = cy + position.getY(i);
-    const flat = 1 - (gx * gx) / (SKULL.rx * SKULL.rx) - (gy * gy) / (SKULL.ry * SKULL.ry);
-    position.setZ(i, (SKULL.rz + bulge) * Math.sqrt(Math.max(0.001, flat)));
-  }
-  geometry.computeVertexNormals();
-  const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
-    map: texture, transparent: true, depthWrite: false
-  }));
-  mesh.position.set(cx, HEAD_Y + cy, 0);
-  return mesh;
-}
-
-function drawEyeOpen(ctx, w, h, side, irisColor) {
-  const cx = w / 2;
-  const cy = h * 0.54;
-  const rx = w * 0.33;
-  const ry = h * 0.38;
-  const ir = rx * 0.6;
-  const dark = '#31221a';
-
-  // white of the eye, shaded where the lid covers it
-  const white = ctx.createRadialGradient(cx, cy - ry * 0.4, rx * 0.25, cx, cy, ry * 1.1);
-  white.addColorStop(0, '#ffffff');
-  white.addColorStop(0.72, '#fcf9f0');
-  white.addColorStop(1, '#ddd3c2');
-  ctx.beginPath();
-  ctx.ellipse(cx, cy, rx, ry, 0, 0, TAU);
-  ctx.fillStyle = white;
-  ctx.fill();
-
-  // iris with light coming from above, a darker rim and a glossy pupil
-  const iris = ctx.createRadialGradient(cx - ir * 0.2, cy - ir * 0.25, ir * 0.1, cx, cy + ir * 0.1, ir);
-  iris.addColorStop(0, hex(mixHex(irisColor, 0xffffff, 0.45)));
-  iris.addColorStop(0.55, hex(irisColor));
-  iris.addColorStop(1, hex(mixHex(irisColor, 0x000000, 0.55)));
-  const irisY = cy + ry * 0.05;
-  ctx.beginPath();
-  ctx.arc(cx, irisY, ir, 0, TAU);
-  ctx.fillStyle = iris;
-  ctx.fill();
-
-  // Fine radial fibres add iris depth without changing the soft cartoon look.
-  ctx.save();
-  ctx.beginPath();
-  ctx.arc(cx, irisY, ir * 0.96, 0, TAU);
-  ctx.clip();
-  for (let i = 0; i < 24; i++) {
-    const angle = (i / 24) * TAU;
-    const inner = ir * (0.58 + (i % 3) * 0.035);
-    const outer = ir * (0.82 + (i % 4) * 0.035);
-    ctx.beginPath();
-    ctx.moveTo(cx + Math.cos(angle) * inner, irisY + Math.sin(angle) * inner);
-    ctx.quadraticCurveTo(
-      cx + Math.cos(angle + 0.035) * ir * 0.74,
-      irisY + Math.sin(angle + 0.035) * ir * 0.74,
-      cx + Math.cos(angle) * outer,
-      irisY + Math.sin(angle) * outer
-    );
-    ctx.strokeStyle = i % 2 ? hex(mixHex(irisColor, 0xffffff, 0.45)) : hex(mixHex(irisColor, 0x000000, 0.55));
-    ctx.globalAlpha = i % 3 === 0 ? 0.28 : 0.16;
-    ctx.lineWidth = ir * (i % 4 === 0 ? 0.035 : 0.02);
-    ctx.stroke();
-  }
-  ctx.restore();
-
-  ctx.beginPath();
-  ctx.arc(cx, irisY, ir, 0, TAU);
-  ctx.lineWidth = ir * 0.13;
-  ctx.strokeStyle = hex(mixHex(irisColor, 0x000000, 0.7));
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(cx, irisY, ir * 0.46, 0, TAU);
-  ctx.fillStyle = '#181008';
-  ctx.fill();
-
-  // Soft upper-lid shading gives the eye a little depth.
-  ctx.save();
-  ctx.beginPath();
-  ctx.ellipse(cx, cy, rx, ry, 0, 0, TAU);
-  ctx.clip();
-  const lidShade = ctx.createLinearGradient(0, cy - ry, 0, cy + ry * 0.25);
-  lidShade.addColorStop(0, 'rgba(93,64,48,0.22)');
-  lidShade.addColorStop(0.42, 'rgba(93,64,48,0.08)');
-  lidShade.addColorStop(1, 'rgba(93,64,48,0)');
-  ctx.fillStyle = lidShade;
-  ctx.fillRect(cx - rx, cy - ry, rx * 2, ry * 1.25);
-  ctx.restore();
-
-  // The two catchlights that make the eye look alive.
-  ctx.beginPath();
-  ctx.arc(cx - ir * 0.34, cy - ir * 0.3, ir * 0.32, 0, TAU);
-  ctx.fillStyle = '#ffffff';
-  ctx.fill();
-  ctx.globalAlpha = 0.9;
-  ctx.beginPath();
-  ctx.arc(cx + ir * 0.3, cy + ir * 0.32, ir * 0.15, 0, TAU);
-  ctx.fillStyle = '#ffffff';
-  ctx.fill();
-  ctx.globalAlpha = 1;
-
-  // outline, drawn thicker along the top like a pen line
-  ctx.beginPath();
-  ctx.ellipse(cx, cy, rx, ry, 0, 0, TAU);
-  ctx.lineWidth = w * 0.05;
-  ctx.strokeStyle = dark;
-  ctx.stroke();
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.ellipse(cx, cy, rx * 1.02, ry * 1.02, 0, Math.PI * 1.02, Math.PI * 1.98);
-  ctx.lineWidth = w * 0.085;
-  ctx.stroke();
-
-  // A short outer-corner flick keeps the eyes expressive but less doll-like.
-  const ox = cx + side * rx * 0.92;
-  const oy = cy - ry * 0.72;
-  ctx.strokeStyle = dark;
-  ctx.lineWidth = w * 0.035;
-  for (let i = 0; i < 1; i++) {
-    ctx.beginPath();
-    ctx.moveTo(ox - side * i * w * 0.06, oy - i * h * 0.02);
-    ctx.quadraticCurveTo(
-      ox + side * w * 0.09, oy - h * 0.10 - i * h * 0.05,
-      ox + side * w * 0.14, oy - h * 0.17 - i * h * 0.09
-    );
-    ctx.stroke();
-  }
-}
-
-function drawEyeClosed(ctx, w, h, side) {
-  const cx = w / 2;
-  const cy = h * 0.5;
-  const rx = w * 0.33;
-  ctx.lineCap = 'round';
-  ctx.strokeStyle = '#31221a';
-  ctx.lineWidth = w * 0.075;
-  ctx.beginPath();
-  ctx.moveTo(cx - rx * 0.9, cy - h * 0.02);
-  ctx.quadraticCurveTo(cx, cy + h * 0.16, cx + rx * 0.9, cy - h * 0.02);
-  ctx.stroke();
-
-  // A single fine corner lash remains visible during a blink.
-  ctx.lineWidth = w * 0.03;
-  for (let i = 0; i < 1; i++) {
-    const lx = cx + side * (rx * 0.3 + i * w * 0.09);
-    const ly = cy + h * 0.06 + i * h * 0.015;
-    ctx.beginPath();
-    ctx.moveTo(lx, ly);
-    ctx.quadraticCurveTo(lx + side * w * 0.05, ly + h * 0.03, lx + side * w * 0.09, ly + h * 0.09);
-    ctx.stroke();
-  }
-}
-
-function drawBrow(ctx, w, h, side, hairColor) {
-  const cx = w / 2;
-  const cy = h / 2;
-  ctx.lineCap = 'round';
-  ctx.strokeStyle = hex(mixHex(hairColor, 0x000000, 0.3));
-  ctx.lineWidth = h * 0.5;
-  ctx.beginPath();
-  ctx.moveTo(cx - side * w * 0.38, cy + h * 0.18);
-  ctx.quadraticCurveTo(cx, cy - h * 0.34, cx + side * w * 0.38, cy - h * 0.02);
-  ctx.stroke();
-}
-
-function drawMouthSmile(ctx, w, h) {
-  const cx = w / 2;
-  const cy = h * 0.42;
-  ctx.lineCap = 'round';
-  ctx.strokeStyle = '#a94c46';
-  ctx.lineWidth = h * 0.3;
-  ctx.beginPath();
-  ctx.moveTo(cx - w * 0.3, cy - h * 0.06);
-  ctx.quadraticCurveTo(cx, cy + h * 0.38, cx + w * 0.3, cy - h * 0.06);
-  ctx.stroke();
-}
-
-function drawMouthOpen(ctx, w, h) {
-  const cx = w / 2;
-  const cy = h * 0.5;
-  const rx = w * 0.33;
-  const ry = h * 0.36;
-  ctx.beginPath();
-  ctx.ellipse(cx, cy, rx, ry, 0, 0, TAU);
-  ctx.fillStyle = '#5c201c';
-  ctx.fill();
-
-  // teeth and tongue, clipped to the mouth so they cannot spill out
-  ctx.save();
-  ctx.clip();
-  ctx.fillStyle = '#fdfdf8';
-  ctx.fillRect(cx - rx, cy - ry, rx * 2, ry * 0.62);
-  ctx.beginPath();
-  ctx.ellipse(cx, cy + ry * 0.9, rx * 0.75, ry * 0.55, 0, 0, TAU);
-  ctx.fillStyle = '#e0808a';
-  ctx.fill();
-  ctx.restore();
-
-  ctx.beginPath();
-  ctx.ellipse(cx, cy, rx, ry, 0, 0, TAU);
-  ctx.lineWidth = h * 0.16;
-  ctx.lineCap = 'round';
-  ctx.strokeStyle = '#a94c46';
-  ctx.stroke();
-}
-
-function drawBlush(ctx, w, h) {
-  const gradient = ctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w * 0.5);
-  gradient.addColorStop(0, 'rgba(240,130,120,0.5)');
-  gradient.addColorStop(0.6, 'rgba(240,130,120,0.25)');
-  gradient.addColorStop(1, 'rgba(240,130,120,0)');
-  ctx.beginPath();
-  ctx.ellipse(w / 2, h / 2, w * 0.48, h * 0.44, 0, 0, TAU);
-  ctx.fillStyle = gradient;
-  ctx.fill();
-}
-
-/// Builds one kid. `look` is a CHARACTERS entry's `look`; `outfit` is what the
-/// shop has put on him ({ hair, glasses, kit, shoes, ball }, each an item or
-/// null). Items can be swapped at any time with setOutfit().
-export function createKid(look, outfit = {}) {
-  const root = new THREE.Group();
-  const body = new THREE.Group();
-  root.add(body);
-
-  // ------------------------------------------------------------ materials
-  const skinMat = surface(look.skin);
-  const kitMat = surface(0xffffff, { roughness: 0.72 });
-  const shortsMat = surface(look.shorts, { roughness: 0.75 });
-  const sockMat = surface(look.sock, { roughness: 0.8 });
-  const shoeMat = surface(look.shoe, { roughness: 0.42 });
-  const hairMat = surface(look.hair, { roughness: 0.85 });
-  const accentMat = surface(look.accent);
-
-  // The face materials. The inside of an ear is the skin a shade darker; the
-  // features themselves are canvas decals built further down, in the head.
-  const earMat = surface(new THREE.Color(look.skin).multiplyScalar(0.9), { roughness: 0.9 });
-  const soleMat = surface(0xf3f6f9, { roughness: 0.7 });
-
-  // ----------------------------------------------------------------- torso
-  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.52, 1.0, 10, 22), kitMat);
-  torso.position.y = 2.05;
-  torso.scale.set(1.27, 0.5, 0.88);
-  body.add(torso);
-
-  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.30, 0.075, 10, 26), accentMat);
-  collar.position.set(0, 2.50, 0.02);
-  collar.rotation.x = HALF_PI;
-  body.add(collar);
-
-  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.24, 0.34, 16), skinMat);
-  neck.position.y = 2.52;
-  body.add(neck);
-
-  const number = new THREE.Mesh(new THREE.PlaneGeometry(0.46, 0.46), numberMaterial(look.number));
-  number.position.set(0, 2.02, 0.47);
-  number.renderOrder = 2;
-  body.add(number);
-
-  const shorts = new THREE.Mesh(new THREE.CylinderGeometry(0.60, 0.70, 0.62, 22), shortsMat);
-  shorts.position.y = 1.55;
-  body.add(shorts);
-
-  const waist = new THREE.Mesh(new THREE.TorusGeometry(0.575, 0.055, 8, 26), accentMat);
-  waist.position.y = 1.84;
-  waist.rotation.x = HALF_PI;
-  body.add(waist);
-
-  // ------------------------------------------------------------------ head
-  // A child's head is one soft mass: a wide skull, a chubby chin and ears
-  // that stick out a little. The features are crisp cartoon drawings bent to
-  // hug the head, which is what makes the face read from across a room.
-  const head = new THREE.Group();
-  head.position.set(0, 2.58, 0);
-  body.add(head);
-
-  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.95, 44, 32), skinMat);
-  skull.position.y = HEAD_Y;
-  skull.scale.set(1.02, 1.04, 0.94);
-  head.add(skull);
-
-  const jaw = new THREE.Mesh(new THREE.SphereGeometry(0.62, 30, 22), skinMat);
-  jaw.position.set(0, HEAD_Y - 0.46, 0.14);
-  jaw.scale.set(0.92, 0.6, 0.8);
-  head.add(jaw);
-
-  for (const side of [-1, 1]) {
-    const ear = new THREE.Mesh(new THREE.SphereGeometry(0.20, 18, 14), skinMat);
-    ear.position.set(side * 0.93, HEAD_Y - 0.02, 0.01);
-    ear.scale.set(0.5, 1, 0.8);
-    head.add(ear);
-
-    const innerEar = new THREE.Mesh(new THREE.SphereGeometry(0.14, 14, 12), earMat);
-    innerEar.position.set(side * 0.95, HEAD_Y - 0.02, 0.05);
-    innerEar.scale.set(0.42, 0.82, 0.55);
-    head.add(innerEar);
-  }
-
-  // The eyes: big cartoon eyes drawn at canvas resolution, with a gradient
-  // iris, a glossy pupil, two catchlights and flicked lashes. Blinking swaps
-  // the whole drawing for its closed-lid twin.
-  const eyeOpen = [];
-  const eyeClosed = [];
-  for (const side of [-1, 1]) {
-    const open = faceDecal(side * 0.33, 0.06, 0.56, 0.72,
-      faceTexture(256, 320, (ctx, w, h) => drawEyeOpen(ctx, w, h, side, look.eye ?? 0x4a3423)),
-      0.02
-    );
-    const closed = faceDecal(side * 0.33, 0.06, 0.56, 0.72,
-      faceTexture(256, 320, (ctx, w, h) => drawEyeClosed(ctx, w, h, side)),
-      0.02
-    );
-    closed.visible = false;
-    open.renderOrder = 4;
-    closed.renderOrder = 4;
-    head.add(open, closed);
-    eyeOpen.push(open);
-    eyeClosed.push(closed);
-  }
-
-  for (const side of [-1, 1]) {
-    const brow = faceDecal(side * 0.33, 0.45, 0.5, 0.2,
-      faceTexture(256, 110, (ctx, w, h) => drawBrow(ctx, w, h, side, look.hair)),
-      0.018
-    );
-    brow.renderOrder = 3;
-    head.add(brow);
-  }
-
-  // The mouth: a smiling curve when closed, a real open mouth with teeth and
-  // a tongue when he eats, crossfaded between the two.
-  const mouthSmile = faceDecal(0, -0.44, 0.62, 0.4,
-    faceTexture(256, 170, drawMouthSmile), 0.017
-  );
-  const mouthOpen = faceDecal(0, -0.44, 0.62, 0.4,
-    faceTexture(256, 170, drawMouthOpen), 0.019
-  );
-  mouthOpen.visible = false;
-  mouthSmile.renderOrder = 3;
-  mouthOpen.renderOrder = 3;
-  head.add(mouthSmile, mouthOpen);
-
-  for (const side of [-1, 1]) {
-    const blush = faceDecal(side * 0.56, -0.2, 0.44, 0.3,
-      faceTexture(160, 110, drawBlush), 0.014
-    );
-    blush.renderOrder = 2;
-    head.add(blush);
-  }
-
-  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.105, 18, 14), skinMat);
-  nose.position.set(0, HEAD_Y - 0.17, 0.88);
-  nose.scale.set(1.1, 0.8, 0.85);
-  head.add(nose);
-
-  // ------------------------------------------------------------------ hair
-  const hairGroup = new THREE.Group();
-  head.add(hairGroup);
-  const glassesGroup = new THREE.Group();
-  head.add(glassesGroup);
-
-  // A shaved side: skin a shade darker than the face, for the mohawk.
-  const stubbleMat = surface(new THREE.Color(look.skin).multiplyScalar(0.8));
-
-  function buildHair(style) {
-    clearGroup(hairGroup);
-    const cap = new THREE.Mesh(
-      new THREE.SphereGeometry(0.98, 40, 28, 0, TAU, 0, 1.15),
-      style === 'mohawk' ? stubbleMat : hairMat
-    );
-    cap.position.y = HEAD_Y;
-    hairGroup.add(cap);
-
-    if (style === 'buzz') return;
-
-    if (style === 'mohawk') {
-      const spike = new THREE.SphereGeometry(0.2, 14, 12);
-      for (let i = 0; i < 8; i++) {
-        const z = 0.62 - i * 0.18;
-        const puff = new THREE.Mesh(spike, hairMat);
-        puff.position.set(0, HEAD_Y + 0.92 - Math.abs(z) * 0.28 + 0.12 * Math.sin(i * 0.4), z);
-        puff.scale.set(0.5, 1.5 - Math.abs(z) * 0.35, 1);
-        hairGroup.add(puff);
-      }
-      return;
-    }
-
-    const back = new THREE.Mesh(new THREE.SphereGeometry(0.93, 32, 22), hairMat);
-    back.position.set(0, HEAD_Y - 0.18, -0.22);
-    back.scale.set(1, 1, 0.95);
-    hairGroup.add(back);
-
-    if (style === 'afro') {
-      const curl = new THREE.SphereGeometry(0.19, 14, 12);
-      const rings = [
-        { y: 0.33, rx: 0.82, rz: 0.72, count: 10 },
-        { y: 0.59, rx: 0.66, rz: 0.56, count: 8 },
-        { y: 0.82, rx: 0.38, rz: 0.34, count: 6 }
-      ];
-      for (let ring = 0; ring < rings.length; ring++) {
-        const row = rings[ring];
-        for (let i = 0; i < row.count; i++) {
-          const angle = (i / row.count) * TAU + ring * 0.22;
-          const puff = new THREE.Mesh(curl, hairMat);
-          puff.position.set(Math.cos(angle) * row.rx, HEAD_Y + row.y, Math.sin(angle) * row.rz);
-          puff.scale.set(0.94 + (i % 3) * 0.08, 0.9 + ((i + ring) % 3) * 0.09, 0.94);
-          hairGroup.add(puff);
-        }
-      }
-      const crown = new THREE.Mesh(curl, hairMat);
-      crown.position.set(0, HEAD_Y + 0.96, 0);
-      crown.scale.set(1.15, 0.95, 1.05);
-      hairGroup.add(crown);
-      return;
-    }
-
-    if (style === 'braids') {
-      const fringe = new THREE.Mesh(new THREE.SphereGeometry(0.35, 20, 16), hairMat);
-      fringe.position.set(0, HEAD_Y + 0.55, 0.39);
-      fringe.scale.set(1.5, 0.5, 0.82);
-      hairGroup.add(fringe);
-      const braid = new THREE.SphereGeometry(0.16, 16, 12);
-      for (const side of [-1, 1]) {
-        for (let i = 0; i < 6; i++) {
-          const link = new THREE.Mesh(braid, hairMat);
-          link.position.set(side * (0.78 - i * 0.015), HEAD_Y + 0.12 - i * 0.21, 0.12 + i * 0.035);
-          link.scale.set(0.88, 1.08, 0.85);
-          hairGroup.add(link);
-        }
-        const tie = new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.035, 8, 16), accentMat);
-        tie.position.set(side * 0.79, HEAD_Y - 0.18, 0.17);
-        tie.rotation.x = HALF_PI;
-        hairGroup.add(tie);
-      }
-      return;
-    }
-
-    if (style === 'ponytail') {
-      const tail = new THREE.Mesh(new THREE.SphereGeometry(0.3, 20, 16), hairMat);
-      tail.position.set(0.16, HEAD_Y + 0.48, -0.62);
-      tail.scale.set(0.72, 1.65, 0.66);
-      tail.rotation.z = -0.26;
-      hairGroup.add(tail);
-      const tie = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.045, 8, 18), accentMat);
-      tie.position.set(0.12, HEAD_Y + 0.33, -0.48);
-      tie.rotation.x = HALF_PI;
-      hairGroup.add(tie);
-      const fringe = new THREE.Mesh(new THREE.SphereGeometry(0.34, 18, 14), hairMat);
-      fringe.position.set(-0.04, HEAD_Y + 0.58, 0.38);
-      fringe.scale.set(1.45, 0.52, 0.88);
-      hairGroup.add(fringe);
-      return;
-    }
-
-    if (style === 'long') {
-      const fall = new THREE.Mesh(new THREE.SphereGeometry(0.8, 26, 18), hairMat);
-      fall.position.set(0, HEAD_Y - 0.78, -0.42);
-      fall.scale.set(1.08, 1.25, 0.5);
-      hairGroup.add(fall);
-      for (const side of [-1, 1]) {
-        const lock = new THREE.Mesh(new THREE.SphereGeometry(0.26, 18, 14), hairMat);
-        lock.position.set(side * 0.86, HEAD_Y - 0.42, 0.04);
-        lock.scale.set(0.7, 2.3, 0.85);
-        hairGroup.add(lock);
-      }
-      const fringe = new THREE.Mesh(new THREE.SphereGeometry(0.4, 20, 16), hairMat);
-      fringe.position.set(0, HEAD_Y + 0.62, 0.38);
-      fringe.scale.set(1.7, 0.55, 0.9);
-      hairGroup.add(fringe);
-      return;
-    }
-
-    if (style === 'bun') {
-      const bun = new THREE.Mesh(new THREE.SphereGeometry(0.34, 20, 16), hairMat);
-      bun.position.set(0, HEAD_Y + 1.02, -0.12);
-      hairGroup.add(bun);
-      const tie = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.05, 8, 18), accentMat);
-      tie.position.set(0, HEAD_Y + 0.84, -0.1);
-      tie.rotation.x = HALF_PI;
-      hairGroup.add(tie);
-      const fringe = new THREE.Mesh(new THREE.SphereGeometry(0.34, 18, 14), hairMat);
-      fringe.position.set(0, HEAD_Y + 0.62, 0.4);
-      fringe.scale.set(1.5, 0.5, 0.85);
-      hairGroup.add(fringe);
-      return;
-    }
-
-    if (style === 'curly') {
-      const curl = new THREE.SphereGeometry(0.23, 16, 12);
-      for (let i = 0; i < 12; i++) {
-        const a = (i / 12) * TAU;
-        const puff = new THREE.Mesh(curl, hairMat);
-        puff.position.set(Math.cos(a) * 0.82, HEAD_Y + 0.51, Math.sin(a) * 0.72);
-        hairGroup.add(puff);
-      }
-      for (let i = 0; i < 7; i++) {
-        const a = (i / 7) * TAU + 0.35;
-        const puff = new THREE.Mesh(curl, hairMat);
-        puff.position.set(Math.cos(a) * 0.49, HEAD_Y + 0.83, Math.sin(a) * 0.43);
-        hairGroup.add(puff);
-      }
-      const top = new THREE.Mesh(curl, hairMat);
-      top.position.set(0, HEAD_Y + 0.96, 0);
-      hairGroup.add(top);
-      return;
-    }
-
-    if (style === 'crop') {
-      const fringe = new THREE.SphereGeometry(0.22, 18, 14);
-      for (let i = 0; i < 5; i++) {
-        const lock = new THREE.Mesh(fringe, hairMat);
-        lock.position.set((i - 2) * 0.22, HEAD_Y + 0.46 + (i % 2) * 0.035, 0.68 - Math.abs(i - 2) * 0.025);
-        lock.scale.set(1.05, 0.75, 0.8);
-        hairGroup.add(lock);
-      }
-      return;
-    }
-
-    const sweep = new THREE.Mesh(new THREE.SphereGeometry(0.34, 24, 18), hairMat);
-    if (style === 'side') {
-      sweep.position.set(-0.16, HEAD_Y + 0.56, 0.40);
-      sweep.scale.set(1.55, 0.6, 1.02);
-      sweep.rotation.z = 0.34;
-    } else {
-      sweep.position.set(0.06, HEAD_Y + 0.72, 0.34);
-      sweep.scale.set(1.45, 0.72, 1.0);
-      sweep.rotation.z = -0.24;
-    }
-    hairGroup.add(sweep);
-  }
-
-  // The first outfit is applied further down, once every mesh it touches exists.
-
-  // ------------------------------------------------------------------ arms
-  function buildArm(side) {
-    const shoulder = new THREE.Group();
-    shoulder.position.set(side * 0.58, 2.30, 0);
-
-    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.215, 0.195, 0.30, 16), kitMat);
-    sleeve.position.y = -0.05;
-
-    const cuff = new THREE.Mesh(new THREE.TorusGeometry(0.185, 0.045, 8, 18), accentMat);
-    cuff.position.y = -0.20;
-    cuff.rotation.x = HALF_PI;
-
-    const upper = new THREE.Mesh(new THREE.CapsuleGeometry(0.15, 0.26, 6, 14), skinMat);
-    upper.position.y = -0.30;
-
-    const elbow = new THREE.Group();
-    elbow.position.y = -0.46;
-
-    const fore = new THREE.Mesh(new THREE.CapsuleGeometry(0.14, 0.22, 6, 14), skinMat);
-    fore.position.y = -0.20;
-
-    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.17, 16, 12), skinMat);
-    hand.position.y = -0.40;
-
-    elbow.add(fore, hand);
-    shoulder.add(sleeve, cuff, upper, elbow);
-    body.add(shoulder);
-    return { shoulder, elbow, hand };
-  }
-
-  const armL = buildArm(-1);
-  const armR = buildArm(1);
-
-  const foodMesh = new THREE.Mesh(new THREE.SphereGeometry(0.19, 16, 12), surface(0xd8443a));
-  foodMesh.position.set(0, -0.30, 0.06);
-  foodMesh.visible = false;
-  armR.hand.add(foodMesh);
-
-  // ------------------------------------------------------------------ legs
-  function buildLeg(side) {
-    const hip = new THREE.Group();
-    hip.position.set(side * 0.26, HIP_Y, 0);
-
-    const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.19, 0.58, 8, 16), skinMat);
-    thigh.position.y = -0.62;
-
-    const sock = new THREE.Mesh(new THREE.CylinderGeometry(0.185, 0.175, 0.28, 14), sockMat);
-    sock.position.y = -1.00;
-
-    const stripe = new THREE.Mesh(new THREE.TorusGeometry(0.183, 0.032, 8, 16), accentMat);
-    stripe.position.y = -0.875;
-    stripe.rotation.x = HALF_PI;
-
-    const shoe = new THREE.Mesh(new THREE.SphereGeometry(0.22, 18, 14), shoeMat);
-    shoe.position.set(0, -1.28, 0.08);
-    shoe.scale.set(1.15, 0.6, 1.65);
-
-    const toe = new THREE.Mesh(new THREE.SphereGeometry(0.13, 12, 10), soleMat);
-    toe.position.set(0, -1.3, 0.4);
-    toe.scale.set(1.15, 0.5, 0.75);
-
-    const heel = new THREE.Mesh(new THREE.SphereGeometry(0.13, 12, 10), soleMat);
-    heel.position.set(0, -1.26, -0.26);
-    heel.scale.set(1.15, 0.6, 0.7);
-
-    const sole = new THREE.Mesh(new THREE.SphereGeometry(0.22, 18, 14), soleMat);
-    sole.position.set(0, -1.355, 0.10);
-    sole.scale.set(1.16, 0.3, 1.62);
-
-    hip.add(thigh, sock, stripe, shoe, toe, heel, sole);
-    body.add(hip);
-    return hip;
-  }
-
-  const legL = buildLeg(-1);
-  const legR = buildLeg(1);
-
-  // ------------------------------------------------------------------ dirt
-  const dirtMat = surface(0x6f4a26, { roughness: 1 });
-  const dirtSpots = [];
-  const headCenter = new THREE.Vector3(0, HEAD_Y, 0);
-
-  function addDirt(parent, center, direction, radius) {
-    const spot = new THREE.Mesh(new THREE.SphereGeometry(0.11, 12, 10), dirtMat);
-    const unit = direction.clone().normalize();
-    spot.position.copy(center).add(unit.clone().multiplyScalar(radius));
-    // Flat disc lying on the skin: its thin axis (z) points along the surface normal.
-    spot.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), unit);
-    spot.scale.set(1, 0.85, 0.32);
-    spot.visible = false;
-    parent.add(spot);
-    dirtSpots.push(spot);
-  }
-
-  addDirt(head, headCenter, new THREE.Vector3(0.62, -0.34, 0.72), 0.94);
-  addDirt(head, headCenter, new THREE.Vector3(-0.42, 0.36, 0.82), 0.94);
-  addDirt(head, headCenter, new THREE.Vector3(0.1, -0.66, 0.72), 0.94);
-  addDirt(body, new THREE.Vector3(0, 2.05, 0), new THREE.Vector3(0.6, 0.15, 0.78), 0.55);
-  addDirt(body, new THREE.Vector3(0, 1.75, 0), new THREE.Vector3(-0.72, 0.1, 0.68), 0.55);
-  addDirt(body, new THREE.Vector3(0, 1.55, 0), new THREE.Vector3(0.15, -0.3, 0.94), 0.58);
-
-  // ---------------------------------------------------------------- shadow
-  const shadowTexture = canvasTexture(128, (ctx, size) => {
-    const gradient = ctx.createRadialGradient(
-      size / 2, size / 2, 0,
-      size / 2, size / 2, size / 2
-    );
-    gradient.addColorStop(0, 'rgba(26,38,32,0.42)');
-    gradient.addColorStop(0.55, 'rgba(26,38,32,0.20)');
-    gradient.addColorStop(1, 'rgba(26,38,32,0)');
+function createShadow(rig) {
+  const texture = canvasTexture(128, 128, (ctx, size) => {
+    const center = size / 2;
+    const gradient = ctx.createRadialGradient(center, center, 0, center, center, center);
+    gradient.addColorStop(0, 'rgba(8,14,13,0.6)');
+    gradient.addColorStop(0.58, 'rgba(8,14,13,0.24)');
+    gradient.addColorStop(1, 'rgba(8,14,13,0)');
     ctx.fillStyle = gradient;
     ctx.fillRect(0, 0, size, size);
   });
-
-  const shadow = new THREE.Mesh(
-    new THREE.PlaneGeometry(2.7, 2.7),
-    new THREE.MeshBasicMaterial({ map: shadowTexture, transparent: true, depthWrite: false })
-  );
+  const shadow = addMesh(rig, new THREE.PlaneGeometry(2.64, 2.33), new THREE.MeshBasicMaterial({
+    map: texture, transparent: true, depthWrite: false
+  }), 0, 0.015);
   shadow.rotation.x = -HALF_PI;
-  shadow.position.y = 0.012;
-  root.add(shadow);
+  return shadow;
+}
 
-  // ------------------------------------------------------------------ ball
-  const ballMat = ballMaterial();
-  const ball = new THREE.Mesh(new THREE.SphereGeometry(0.33, 24, 18), ballMat);
-  ball.visible = false;
-  root.add(ball);
-
-  // ---------------------------------------------------------------- shower
-  const shower = new THREE.Group();
-  const pipe = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.05, 0.05, 0.9, 10),
-    surface(0x8ea3b8, { roughness: 0.35, metalness: 0.6 })
-  );
-  pipe.position.set(0, 5.2, -0.2);
-  const rose = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.30, 0.16, 0.18, 16),
-    surface(0x9bb0c4, { roughness: 0.3, metalness: 0.7 })
-  );
-  rose.position.set(0, 4.72, -0.05);
-  shower.add(pipe, rose);
-
-  const drops = [];
-  const dropMat = new THREE.MeshBasicMaterial({
-    color: 0xa8d8f8, transparent: true, opacity: 0.75, depthWrite: false
-  });
-  const dropGeom = new THREE.CylinderGeometry(0.018, 0.018, 0.34, 6);
-  for (let i = 0; i < 12; i++) {
-    const drop = new THREE.Mesh(dropGeom, dropMat);
+function createShower(rig) {
+  const root = new THREE.Group();
+  const chrome = surface(0x9bb8c4, { roughness: 0.33, metalness: 0.44 });
+  addMesh(root, new THREE.CylinderGeometry(0.038, 0.038, 0.70, 10), chrome, 0, 0.60, -0.08);
+  addMesh(root, new THREE.CylinderGeometry(0.142, 0.259, 0.12, 20), chrome, 0, 0.235, -0.08);
+  const water = new THREE.MeshBasicMaterial({ color: 0xbbeaff, transparent: true, opacity: 0.76, depthWrite: false });
+  const dropShape = new THREE.CylinderGeometry(0.012, 0.012, 0.225, 6);
+  const drops = Array.from({ length: 12 }, (_, i) => {
     const angle = (i / 12) * TAU;
-    const spread = 0.1 + (i % 4) * 0.08;
-    drop.userData = {
-      x: Math.cos(angle) * spread,
-      z: Math.sin(angle) * spread,
-      speed: 3.2 + (i % 5) * 0.55,
-      offset: (i / 12) * 1.6
-    };
-    shower.add(drop);
-    drops.push(drop);
-  }
-  shower.visible = false;
-  root.add(shower);
+    const spread = 0.09 + (i % 4) * 0.074;
+    const mesh = addMesh(root, dropShape, water);
+    return { mesh, x: Math.cos(angle) * spread, z: Math.sin(angle) * spread, speed: 2.8 + (i % 5) * 0.43, offset: i / 12 };
+  });
+  root.visible = false;
+  rig.add(root);
+  return { root, drops };
+}
 
-  // ------------------------------------------------------------------ foam
-  const foamMat = surface(0xffffff, { roughness: 1 });
-  const foamGroup = new THREE.Group();
-  const foamSpots = [
-    [0.0, HEAD_Y + 0.92, 0.0, 0.30],
-    [0.5, HEAD_Y + 0.78, 0.32, 0.24],
-    [-0.52, HEAD_Y + 0.7, 0.28, 0.26],
-    [0.15, HEAD_Y + 0.6, 0.62, 0.22],
-    [-0.2, 2.45, 0.42, 0.26],
-    [0.42, 2.15, 0.36, 0.24],
-    [-0.4, 1.9, 0.34, 0.22]
-  ];
-  for (const [x, y, z, r] of foamSpots) {
-    const puff = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 10), foamMat);
-    puff.position.set(x, y, z);
-    foamGroup.add(puff);
-  }
-  foamGroup.visible = false;
-  body.add(foamGroup);
-
-  // ------------------------------------------------------------------- Zzz
-  const zzz = [];
-  for (let i = 0; i < 3; i++) {
-    const sprite = new THREE.Sprite(zzzMaterial());
-    sprite.scale.setScalar(0.5);
+function createSleepSprites(rig) {
+  const map = canvasTexture(64, 64, (ctx, size) => {
+    ctx.font = '900 48px Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#c0f0ff';
+    ctx.fillText('Z', size / 2, size / 2 + 2);
+  });
+  return Array.from({ length: 3 }, () => {
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map, transparent: true, depthWrite: false }));
+    sprite.scale.setScalar(0.50);
     sprite.visible = false;
-    root.add(sprite);
-    zzz.push(sprite);
+    rig.add(sprite);
+    return sprite;
+  });
+}
+
+export function createKid(look, outfit = {}, level = 1) {
+  const root = new THREE.Group();
+  const rig = new THREE.Group();
+  const body = new THREE.Group();
+  const trunk = new THREE.Group();
+  const head = new THREE.Group();
+  root.add(rig);
+  rig.add(body);
+  body.add(trunk, head);
+
+  const materials = {
+    skin: surface(look.skin, { roughness: 0.76 }),
+    jersey: surface(0xffffff, { roughness: 0.79, vertexColors: true }),
+    sleeve: surface(look.kit, { roughness: 0.81 }),
+    shorts: surface(look.shorts, { roughness: 0.83, vertexColors: true }),
+    sock: surface(look.sock, { roughness: 0.9 }),
+    trim: surface(look.trim, { roughness: 0.72 }),
+    accent: surface(look.accent, { roughness: 0.72 })
+  };
+
+  const pigment = new THREE.Color();
+  addMesh(trunk, profileGeometry(JERSEY, {
+    tint: (v, angle) => pigment.setScalar(0.80 + 0.17 * v + 0.055 * Math.cos(angle * 4 + v * 2))
+  }), materials.jersey);
+  const collar = addMesh(trunk, new THREE.TorusGeometry(0.204, 0.032, 8, 32), materials.trim, 0, 1.061, 0.008);
+  collar.rotation.x = HALF_PI;
+  collar.scale.y = 0.86;
+  const piping = addMesh(trunk, new THREE.TorusGeometry(0.213, 0.013, 7, 32), materials.accent, 0, 1.034, 0.010);
+  piping.rotation.x = HALF_PI;
+  piping.scale.y = 0.90;
+  addMesh(trunk, new THREE.CylinderGeometry(0.168, 0.186, 0.235, 22), materials.skin, 0, 1.131);
+  addMesh(trunk, profileGeometry(SHORT_WAIST, {
+    rows: 17, columns: 28,
+    tint: (v) => pigment.setScalar(0.83 + v * 0.14)
+  }), materials.shorts);
+
+  const face = buildFace(head, look);
+  const hair = new THREE.Group();
+  const glasses = new THREE.Group();
+  head.add(hair, glasses);
+
+  const armL = buildArm(trunk, -1, materials);
+  const armR = buildArm(trunk, 1, materials);
+  const foodGrip = new THREE.Group();
+  foodGrip.position.set(0, -0.344, 0.087);
+  armR.elbow.add(foodGrip);
+  const foodMesh = ellipsoid(foodGrip, surface(0xd8443a), [0, -0.074, 0.005], [0.133, 0.128, 0.131]);
+  foodMesh.visible = false;
+
+  const legL = buildLeg(body, -1, materials);
+  const legR = buildLeg(body, 1, materials);
+  const shadow = createShadow(rig);
+  const shower = createShower(rig);
+  const zzz = createSleepSprites(rig);
+
+  const dirtMaterial = surface(mixColor(look.skin, 0x5b391c, 0.76), { roughness: 1 });
+  const dirtSpots = [[0.387, 0.462, 0.045], [-0.439, 0.506, 0.052], [0.282, 0.220, 0.043]].map(([x, y, size]) => {
+    const spot = ellipsoid(head, dirtMaterial, [x, y, face.depth(x, y) + 0.003], [size, size * 0.62, 0.013], 12);
+    spot.rotation.y = x * 0.8;
+    return spot;
+  });
+  dirtSpots.push(
+    ellipsoid(trunk, dirtMaterial, [-0.287, 0.410, 0.221], [0.070, 0.039, 0.018], 12),
+    ellipsoid(trunk, dirtMaterial, [0.297, 0.273, 0.225], [0.049, 0.043, 0.017], 12),
+    ellipsoid(trunk, dirtMaterial, [0.112, 0.664, 0.287], [0.061, 0.042, 0.014], 12)
+  );
+  dirtSpots.forEach((spot) => { spot.visible = false; });
+
+  const foamMaterial = surface(0xfffbf1, { roughness: 0.9 });
+  const bubbles = [
+    [head, -0.28, 1.34, 0.14, 0.184], [head, 0.27, 1.26, 0.28, 0.167],
+    [head, 0.11, 1.39, 0.14, 0.217], [head, -0.34, 1.22, 0.28, 0.129],
+    [trunk, -0.27, 0.75, 0.25, 0.171], [trunk, 0.32, 0.64, 0.25, 0.165],
+    [trunk, 0.12, 0.39, 0.29, 0.158]
+  ].map(([parent, x, y, z, radius]) => {
+    const puff = ellipsoid(parent, foamMaterial, [x, y, z], [radius, radius * 0.75, radius], 12);
+    puff.visible = false;
+    return puff;
+  });
+
+  let stage = growthAtLevel(level);
+  let defaults = defaultEquipment(look, stage);
+  let targetGrowth = playerProportions(look, stage.progress);
+  let maturity = stage.progress;
+  let proportions = targetGrowth;
+  let ball;
+  let worn = outfit;
+  let fitted = {};
+
+  function applyGrowth() {
+    trunk.position.y = proportions.hip;
+    trunk.scale.set(proportions.shoulders, proportions.torso, proportions.depth);
+    head.position.y = proportions.neck;
+    head.scale.set(proportions.headX, proportions.headY, proportions.headDepth);
+    face.setAge(maturity);
+
+    for (const { side, hip, leg, foot } of [legL, legR]) {
+      hip.position.set(side * 0.24 * proportions.shoulders, proportions.hip, 0);
+      leg.scale.set(proportions.legWidth, proportions.hip / CHILD_HIP, proportions.legWidth);
+      foot.position.set(0, -proportions.hip, 0.012);
+      foot.scale.setScalar(proportions.boot);
+    }
+    shower.root.position.y = proportions.height;
+    if (ball) ball.root.scale.setScalar(proportions.ball);
   }
 
-  // ---------------------------------------------------------------- glasses
-  function buildGlasses(item) {
-    clearGroup(glassesGroup, true);
-    if (!item) return;
-
-    const frameMat = surface(item.frame, { roughness: 0.4 });
-    const lensMat = new THREE.MeshStandardMaterial({
-      color: item.lens,
-      roughness: 0.12,
-      metalness: 0.1,
-      transparent: true,
-      opacity: item.lensOpacity,
-      side: THREE.DoubleSide,
-      depthWrite: false
-    });
-    const y = HEAD_Y - 0.02;
-    const z = 0.97;
-
-    const roundedRect = (path, width, height, radius) => {
-      path.moveTo(-width / 2 + radius, -height / 2);
-      path.lineTo(width / 2 - radius, -height / 2);
-      path.quadraticCurveTo(width / 2, -height / 2, width / 2, -height / 2 + radius);
-      path.lineTo(width / 2, height / 2 - radius);
-      path.quadraticCurveTo(width / 2, height / 2, width / 2 - radius, height / 2);
-      path.lineTo(-width / 2 + radius, height / 2);
-      path.quadraticCurveTo(-width / 2, height / 2, -width / 2, height / 2 - radius);
-      path.lineTo(-width / 2, -height / 2 + radius);
-      path.quadraticCurveTo(-width / 2, -height / 2, -width / 2 + radius, -height / 2);
-      return path;
+  function setOutfit(next = {}, refit = false) {
+    worn = next;
+    const nextFit = {
+      hair: next.hair ?? defaults.hair,
+      glasses: next.glasses ?? null,
+      kit: next.kit ?? defaults.kit,
+      shoes: next.shoes ?? defaults.shoes,
+      ball: next.ball ?? defaults.ball
     };
 
-    for (const side of [-1, 1]) {
-      const x = side * 0.33;
-      let frame;
-      let lens;
-
-      if (item.shape === 'star') {
-        const outer = starShape(0.37, 0.17);
-        outer.holes.push(starHole(0.29, 0.13));
-        frame = new THREE.Mesh(
-          new THREE.ExtrudeGeometry(outer, { depth: 0.05, bevelEnabled: false }),
-          frameMat
-        );
-        lens = new THREE.Mesh(new THREE.ShapeGeometry(starShape(0.3, 0.135)), lensMat);
-        frame.position.set(x, y + 0.02, z - 0.025);
-        lens.position.set(x, y + 0.02, z);
-      } else if (item.shape === 'square') {
-        const outer = roundedRect(new THREE.Shape(), 0.72, 0.58, 0.15);
-        outer.holes.push(roundedRect(new THREE.Path(), 0.57, 0.42, 0.1));
-        frame = new THREE.Mesh(new THREE.ExtrudeGeometry(outer, { depth: 0.045, bevelEnabled: false }), frameMat);
-        lens = new THREE.Mesh(
-          new THREE.ShapeGeometry(roundedRect(new THREE.Shape(), 0.56, 0.41, 0.09)), lensMat
-        );
-        frame.position.set(x, y, z - 0.025);
-        lens.position.set(x, y, z);
-      } else {
-        const wide = item.shape === 'sport' ? 1.3 : item.shape === 'sun' ? 1.18 : item.shape === 'oval' ? 1.2 : 1;
-        const tall = item.shape === 'sport' ? 0.78 : item.shape === 'sun' ? 0.88 : item.shape === 'oval' ? 0.78 : 1;
-        const radius = item.shape === 'sun' ? 0.32 : 0.29;
-        frame = new THREE.Mesh(
-          new THREE.TorusGeometry(radius, item.shape === 'sport' ? 0.055 : 0.04, 10, 28),
-          frameMat
-        );
-        lens = new THREE.Mesh(new THREE.CircleGeometry(radius, 28), lensMat);
-        frame.scale.set(wide, tall, 1);
-        lens.scale.set(wide, tall, 1);
-        frame.position.set(x, y, z);
-        lens.position.set(x, y, z);
-      }
-      glassesGroup.add(frame, lens);
-
-      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.9), frameMat);
-      arm.position.set(side * 0.79, y, 0.55);
-      arm.rotation.y = -side * 0.31;
-      glassesGroup.add(arm);
+    if (nextFit.hair !== fitted.hair || refit) {
+      disposeSceneGraph(hair);
+      buildHair(hair, look, face, nextFit.hair, stage);
     }
-
-    const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.05, 0.05), frameMat);
-    bridge.position.set(0, y + 0.07, z);
-    glassesGroup.add(bridge);
+    if (nextFit.glasses !== fitted.glasses || refit) {
+      disposeSceneGraph(glasses);
+      buildGlasses(glasses, face, nextFit.glasses, stage);
+    }
+    if (nextFit.kit !== fitted.kit) {
+      const kit = nextFit.kit;
+      materials.jersey.map?.dispose();
+      materials.jersey.map = jerseyTexture(kit, look);
+      materials.jersey.needsUpdate = true;
+      materials.sleeve.color.setHex(kit.kit);
+      materials.shorts.color.setHex(kit.shorts);
+      materials.sock.color.setHex(kit.sock);
+      materials.trim.color.setHex(kit.trim ?? kit.accent);
+      materials.accent.color.setHex(kit.accent);
+    }
+    if (nextFit.shoes !== fitted.shoes || nextFit.kit !== fitted.kit || refit) {
+      for (const leg of [legL, legR]) leg.boot.dress(nextFit.shoes, nextFit.kit, stage);
+    }
+    if (ball && nextFit.ball !== fitted.ball) ball.setDesign(nextFit.ball);
+    fitted = nextFit;
   }
 
-  // ----------------------------------------------------------------- outfit
-  function applyKit(src) {
-    kitMat.map?.dispose();
-    const texture = kitTexture(src);
-    kitMat.map = texture;
-    kitMat.color.setHex(texture ? 0xffffff : src.kit);
-    kitMat.needsUpdate = true;
-    accentMat.color.setHex(src.accent);
-    shortsMat.color.setHex(src.shorts);
-    sockMat.color.setHex(src.sock);
-  }
-
-  function setOutfit(next = {}) {
-    // Hair: the style and, for dyed styles, the colour too. The brows keep
-    // their natural colour — a dyed dye-job on the brows reads wrong.
-    const hair = next.hair || null;
-    hairMat.color.setHex(hair?.color ?? look.hair);
-    buildHair(hair?.style ?? look.hairStyle);
-
-    buildGlasses(next.glasses || null);
-    applyKit(next.kit || look);
-
-    const shoes = next.shoes || null;
-    shoeMat.color.setHex(shoes ? shoes.color : look.shoe);
-    shoeMat.metalness = shoes?.metal ?? 0.02;
-    shoeMat.roughness = shoes?.rough ?? 0.42;
-
-    paintBall(ballMat, next.ball || DEFAULT_BALL);
+  function setLevel(nextLevel) {
+    const nextStage = growthAtLevel(nextLevel);
+    if (nextStage.level === stage.level) return;
+    const changedStage = nextStage.index !== stage.index;
+    stage = nextStage;
+    targetGrowth = playerProportions(look, stage.progress);
+    if (changedStage) {
+      defaults = defaultEquipment(look, stage);
+      setOutfit(worn, true);
+    }
   }
 
   setOutfit(outfit);
+  applyGrowth();
 
   // -------------------------------------------------------------- pose state
   const pose = {
@@ -1057,13 +312,9 @@ export function createKid(look, outfit = {}) {
   let modeUntil = Infinity;
   let blinkTimer = 2.2;
   let blinkLeft = 0;
-  let eyesShown = true;
   let showerOn = false;
-  let foamLevel = 0;
   let dirtLevel = 0;
   let kickBoost = 0;
-  let levelScale = 1;
-  let currentScale = 1;
 
   function resetWant() {
     want.hop = 0;
@@ -1096,36 +347,30 @@ export function createKid(look, outfit = {}) {
       foodMesh.visible = true;
     }
     if (next !== 'eat') foodMesh.visible = false;
-    if (next === 'train') ball.visible = true;
-    if (next !== 'train') ball.visible = false;
+    if (next === 'train' && !ball) {
+      ball = createFootball(proportions.ball, fitted.ball);
+      rig.add(ball.root);
+    }
+    if (ball) ball.root.visible = next === 'train';
   }
 
   function setShower(on) {
     showerOn = on;
-    shower.visible = on;
-    if (!on) foamLevel = 0;
-    foamGroup.visible = false;
+    shower.root.visible = on;
+    setFoam(0);
     if (on && mode !== 'sleep') play('bath');
     if (!on && mode === 'bath') play('idle');
   }
 
   function setFoam(level) {
-    foamLevel = Math.min(1, Math.max(0, level));
-    foamGroup.visible = foamLevel > 0.05;
-    const shown = Math.round(foamLevel * foamGroup.children.length);
-    foamGroup.children.forEach((puff, index) => { puff.visible = index < shown; });
+    const foamLevel = Math.min(1, Math.max(0, level));
+    const shown = Math.round(foamLevel * bubbles.length);
+    bubbles.forEach((puff, index) => { puff.visible = index < shown; });
   }
 
   function setDirt(level) {
     dirtLevel = Math.min(dirtSpots.length, Math.max(0, Math.round(level)));
     dirtSpots.forEach((spot, index) => { spot.visible = index < dirtLevel; });
-  }
-
-  function setLevel(level) {
-    // Adult height at the last level, small child at the first. The scale is
-    // its own thing on the root, never mixed into the hop, so growing never
-    // makes him jump or shrink for a frame.
-    levelScale = 0.80 + Math.min(level, 30) * 0.0125;
   }
 
   function kick() {
@@ -1138,10 +383,13 @@ export function createKid(look, outfit = {}) {
       play(showerOn ? 'bath' : 'idle');
     }
 
-    currentScale += (levelScale - currentScale) * Math.min(1, dt * 5);
-    // Lying down he is wider than he is tall, so he shrinks a little to stay
-    // inside a narrow phone screen while he sleeps.
-    root.scale.setScalar(currentScale * (1 - 0.34 * pose.lie));
+    if (maturity !== stage.progress) {
+      maturity = Math.abs(maturity - stage.progress) < 0.0005
+        ? stage.progress
+        : THREE.MathUtils.damp(maturity, stage.progress, 6, dt);
+      proportions = maturity === stage.progress ? targetGrowth : playerProportions(look, maturity);
+      applyGrowth();
+    }
 
     blinkTimer -= dt;
     if (blinkTimer <= 0) {
@@ -1219,10 +467,17 @@ export function createKid(look, outfit = {}) {
       want.headX = 0.2;
       want.mouth = 0.45;
 
-      kickBoost = Math.max(0, kickBoost - dt * 3.2);
       const lift = Math.abs(Math.sin(f * 0.5)) * 1.35 + kickBoost;
-      ball.position.set(Math.sin(f * 0.5) * 0.5, 0.33 + lift, 0.62);
-      ball.rotation.x += dt * 5.5;
+      ball.root.position.set(Math.sin(f * 0.5) * 0.52, proportions.ball + lift, 0.66);
+      ball.root.rotation.x += dt * 5.5;
+      ball.root.rotation.z += dt * 1.8;
+    } else if (mode === 'ready') {
+      want.lean = 0.08;
+      want.duck = 0.045;
+      want.armRX = want.armLX = 0.19;
+      want.splayR = want.splayL = 0.32;
+      want.legR = kickBoost * 0.54;
+      want.breath = Math.sin(t * 2.3) * 0.018;
     } else if (mode === 'sleep') {
       want.lie = 1;
       want.eyes = 0.05;
@@ -1256,13 +511,15 @@ export function createKid(look, outfit = {}) {
     if (mode !== 'sleep' && mode !== 'wake') {
       want.eyes = blinkLeft > 0 ? 0.08 : 1;
     }
+    kickBoost = Math.max(0, kickBoost - dt * 3.2);
 
     const blend = Math.min(1, dt * 9);
     for (const key in pose) pose[key] += (want[key] - pose[key]) * blend;
 
     // ------------------------------------------------------------- apply
     const lie = pose.lie;
-    body.position.x = -2.2 * lie;
+    rig.scale.setScalar(1 - 0.34 * lie);
+    body.position.x = -proportions.height * 0.5 * lie;
     body.position.y = (1 - lie) * (pose.hop - pose.duck) + lie * 0.95;
     body.rotation.z = -HALF_PI * lie + pose.roll * (1 - lie);
     body.rotation.x = pose.lean * (1 - lie);
@@ -1274,35 +531,19 @@ export function createKid(look, outfit = {}) {
     armL.elbow.rotation.x = -pose.elbowL;
     armR.elbow.rotation.x = -pose.elbowR;
 
-    legL.rotation.x = -pose.legL;
-    legR.rotation.x = -pose.legR;
+    legL.hip.rotation.x = -pose.legL;
+    legR.hip.rotation.x = -pose.legR;
 
-    torso.scale.y = 0.5 * (1 + pose.breath);
-
-    // Blinking swaps the open eyes for their closed lids; the mouth crossfades
-    // from a smile to an open mouth while he eats, with a chew wobble on top.
-    const openEyes = pose.eyes > 0.5;
-    if (openEyes !== eyesShown) {
-      eyesShown = openEyes;
-      eyeOpen.forEach((mesh) => { mesh.visible = openEyes; });
-      eyeClosed.forEach((mesh) => { mesh.visible = !openEyes; });
-    }
-
-    const open = smoothstep(0.3, 0.72, pose.mouth);
-    mouthSmile.material.opacity = 1 - open;
-    mouthOpen.visible = open > 0.02;
-    mouthOpen.material.opacity = open;
-    mouthOpen.scale.y = 0.85 + 0.3 * open + 0.15 * open * Math.sin(modeT * 13);
+    trunk.scale.y = proportions.torso * (1 + pose.breath);
+    face.setExpression(pose.eyes <= 0.5, smoothstep(0.30, 0.72, pose.mouth));
 
     shadow.scale.set(1 + lie * 0.85, 1 + lie * 0.45, 1);
     shadow.position.y = 0.012;
 
-    // water fell from the rose, and bubbles drift up off him
     if (showerOn) {
-      for (const drop of drops) {
-        const d = drop.userData;
-        const y = 4.62 - ((t * d.speed + d.offset) % 1) * 1.35;
-        drop.position.set(d.x, y, d.z - 0.05);
+      for (const drop of shower.drops) {
+        const y = 0.18 - ((t * drop.speed + drop.offset) % 1) * 1.50;
+        drop.mesh.position.set(drop.x, y, drop.z - 0.08);
       }
     }
 
@@ -1332,6 +573,8 @@ export function createKid(look, outfit = {}) {
     setFoam,
     setShowerOn: setShower,
     kick,
+    get height() { return targetGrowth.height; },
+    get width() { return targetGrowth.width; },
     get mode() { return mode; },
     get dirtLevel() { return dirtLevel; },
     get isAwake() { return mode !== 'sleep'; }
