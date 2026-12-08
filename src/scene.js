@@ -98,19 +98,25 @@ export class SceneManager {
 /// those live on until disposed, and a game that restarts a few times without
 /// this will run the device out of memory.
 export function disposeSceneGraph(root) {
+  const geometries = new Set();
+  const materials = new Set();
+  const textures = new Set();
   root.traverse((object) => {
-    if (object.geometry) object.geometry.dispose();
-
-    const materials = Array.isArray(object.material)
-      ? object.material
-      : object.material ? [object.material] : [];
-
-    for (const material of materials) {
-      for (const value of Object.values(material)) {
-        if (value && value.isTexture) value.dispose();
-      }
-      material.dispose();
+    if (object.geometry) geometries.add(object.geometry);
+    if (object.isInstancedMesh) object.dispose();
+    if (Array.isArray(object.material)) {
+      object.material.forEach((material) => materials.add(material));
+    } else if (object.material) {
+      materials.add(object.material);
     }
   });
+  for (const material of materials) {
+    for (const value of Object.values(material)) {
+      if (value?.isTexture) textures.add(value);
+    }
+    material.dispose();
+  }
+  for (const texture of textures) texture.dispose();
+  for (const geometry of geometries) geometry.dispose();
   root.clear();
 }
