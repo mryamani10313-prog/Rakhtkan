@@ -8,6 +8,8 @@ import { el, icon, roundButton, soundButton, toast } from '../ui.js';
 import { haptic } from '../haptics.js';
 import { sfx } from '../audio.js';
 import { createKid } from '../kid.js';
+import { createFootball } from '../football.js';
+import { defaultEquipment, growthAtLevel } from '../playerAppearance.js';
 import { recordPenalty } from '../leagues.js';
 import { recordPenaltyMatch } from '../stats.js';
 import { recordGameTime, GAME_TIME_LIMIT_MESSAGE } from '../parentReport.js';
@@ -106,9 +108,11 @@ export class PenaltyScene extends Scene {
     this.root.add(this.penaltySpot);
 
     const otherKey = CHAR_KEYS[(CHAR_KEYS.indexOf(state.char) + 1) % CHAR_KEYS.length];
+    const outfit = currentOutfit();
+    const { level } = levelInfo();
     this.actors = [
-      this.makeActor(state.char, currentOutfit()),
-      this.makeActor(otherKey)
+      this.makeActor(state.char, outfit, level),
+      this.makeActor(otherKey, undefined, level)
     ];
     this.targetMarker = new THREE.Mesh(
       new THREE.TorusGeometry(0.42, 0.045, 8, 28),
@@ -116,26 +120,15 @@ export class PenaltyScene extends Scene {
     );
     this.root.add(this.targetMarker);
 
-    this.ball = new THREE.Mesh(
-      new THREE.SphereGeometry(0.2, 18, 14),
-      new THREE.MeshStandardMaterial({ color: 0xf7f7ee, roughness: 0.5 })
-    );
-    const seam = new THREE.Mesh(
-      new THREE.TorusGeometry(0.14, 0.012, 5, 18),
-      new THREE.MeshBasicMaterial({ color: 0x344252 })
-    );
-    seam.position.z = 0.01;
-    this.ball.add(seam);
+    const design = outfit.ball ?? defaultEquipment(CHARACTERS[state.char].look, growthAtLevel(level)).ball;
+    this.ball = createFootball(0.2, design).root;
     this.root.add(this.ball);
     this.resetBall();
   }
 
-  makeActor(characterKey, outfit) {
-    const kid = createKid(CHARACTERS[characterKey].look, outfit || undefined);
-    kid.setLevel(levelInfo().level);
-    kid.setDirt(0);
-    kid.play('train');
-    kid.root.scale.setScalar(0.58);
+  makeActor(characterKey, outfit, level) {
+    const kid = createKid(CHARACTERS[characterKey].look, outfit, level);
+    kid.play('ready');
     this.root.add(kid.root);
     return { kid, root: kid.root };
   }
@@ -292,7 +285,7 @@ export class PenaltyScene extends Scene {
       const shooting = index === shooterIndex;
       actor.root.rotation.y = shooting ? Math.PI : 0;
       actor.root.position.set(0, 0, shooting ? 2.45 : -2.12);
-      actor.kid.play('train');
+      actor.kid.play('ready');
     }
     this.updateMarker();
   }
