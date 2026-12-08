@@ -10,6 +10,8 @@ import { el, icon, roundButton, soundButton, PALETTE, toast } from '../ui.js';
 import { haptic } from '../haptics.js';
 import { sfx } from '../audio.js';
 import { createKid } from '../kid.js';
+import { createFootball } from '../football.js';
+import { defaultEquipment, growthAtLevel } from '../playerAppearance.js';
 import { teamFriend, recordTeamMatch, playerName } from '../friends.js';
 import { recordHeadball } from '../leagues.js';
 import { recordMatch } from '../stats.js';
@@ -134,23 +136,18 @@ export class HeadballScene extends Scene {
       });
     }
 
+    const outfit = currentOutfit();
+    const { level } = levelInfo();
+    const look = CHARACTERS[state.char].look;
     this.players = [
-      this.makePlayer(state.char, currentOutfit(), 1),
-      this.makePlayer(this.opponentKey(), null, -1)
+      this.makePlayer(state.char, outfit, level, 1),
+      this.makePlayer(this.opponentKey(), undefined, this.friend?.level ?? level, -1)
     ];
 
-    this.ballMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(1, 20, 16),
-      new THREE.MeshStandardMaterial({ color: 0xf8f8ee, roughness: 0.52 })
-    );
+    const design = outfit.ball ?? defaultEquipment(look, growthAtLevel(level)).ball;
+    this.ballMesh = createFootball(1, design).root;
     this.ballMesh.position.z = 0.9;
     this.root.add(this.ballMesh);
-    this.ballSeam = new THREE.Mesh(
-      new THREE.TorusGeometry(1, 0.027, 6, 24),
-      new THREE.MeshBasicMaterial({ color: 0x273646 })
-    );
-    this.ballSeam.position.z = 0.02;
-    this.ballMesh.add(this.ballSeam);
   }
 
   opponentKey() {
@@ -159,9 +156,8 @@ export class HeadballScene extends Scene {
     return CHAR_KEYS[(index + 1) % CHAR_KEYS.length];
   }
 
-  makePlayer(characterKey, outfit, attackDirection) {
-    const kid = createKid(CHARACTERS[characterKey].look, outfit || undefined);
-    kid.setLevel(levelInfo().level);
+  makePlayer(characterKey, outfit, level, attackDirection) {
+    const kid = createKid(CHARACTERS[characterKey].look, outfit, level);
     kid.setDirt(0);
     kid.play('idle');
     const root = new THREE.Group();
@@ -809,7 +805,7 @@ export class HeadballScene extends Scene {
     this.players.forEach((player, index) => {
       player.width = this.fieldHeight * 0.12;
       player.height = this.playerHeight;
-      player.root.scale.setScalar(this.playerHeight / 5.1);
+      player.root.scale.setScalar(this.playerHeight / player.kid.height);
       player.x = index === 0 ? -this.fieldWidth * 0.23 : this.fieldWidth * 0.23;
       player.y = 0;
       player.root.position.set(player.x, this.groundY, 0.2);
