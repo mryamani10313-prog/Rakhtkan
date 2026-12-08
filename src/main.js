@@ -9,6 +9,9 @@ import { load, state } from './state.js';
 import { themeColor } from './theme.js';
 import { bootOnline } from './online.js';
 import { publishProfile } from './friends.js';
+// Side effect only: installs window.RakhtkanBilling when the Android app
+// has the Myket Billing plugin, and restores purchases Myket already knows.
+import './billingBridge.js';
 
 const stage = document.getElementById('stage');
 
