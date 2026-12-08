@@ -5,21 +5,19 @@
 // same value.
 
 import { itemById, resolveOutfit, SLOTS } from './items.js';
-import { SEASONS, seasonAtLevel } from './progression.js';
+import { MAX_LEVEL, SEASONS, seasonAtLevel } from './progression.js';
 import { BADGES, COLORS, CATALOG, MAX_MESSAGES } from './clubData.js';
 import { PRODUCTS, isOneTime } from './products.js';
 import { MEDAL_IDS } from './medalData.js';
 
-export { SEASONS, seasonAtLevel };
+export { MAX_LEVEL, SEASONS, seasonAtLevel };
 
 const SAVE_KEY = 'rakhtkan-save-v2';
 // The build this game replaces kept its progress here. It is read once, folded
 // into the new save, and left untouched on the device.
 const LEGACY_KEY = 'rakhtkan-save-v1';
 
-export const MAX_LEVEL = 30;
-
-/// The three kids, with the colours and shirt of the poster art.
+/// The three players and the colours of their signature kits.
 export const CHARACTERS = {
   ronaldo: {
     key: 'ronaldo',
@@ -27,17 +25,9 @@ export const CHARACTERS = {
     short: 'رونالدو',
     tag: 'سریع و پرقدرت',
     look: {
-      skin: 0xf3c7a0,
-      hair: 0x231f1d,
-      hairStyle: 'quiff',
-      eye: 0x3f5a3a,
-      kit: 0xd7263d,
-      kitStyle: 'plain',
-      accent: 0x1c7a45,
-      shorts: 0xffffff,
-      sock: 0xffffff,
-      shoe: 0x252b36,
-      number: '۷'
+      identity: 'ronaldo', skin: 0xce8d66, hair: 0x241a18, eye: 0x625239,
+      kit: 0xce2641, accent: 0x228669, trim: 0xffd080, shorts: 0x103f37, sock: 0xcc2842,
+      shoe: 0xf3efeb, number: '7', shirtName: 'RONALDO'
     }
   },
   dinho: {
@@ -46,17 +36,9 @@ export const CHARACTERS = {
     short: 'دینیو',
     tag: 'خوش‌خنده و تکنیکی',
     look: {
-      skin: 0xa9744f,
-      hair: 0x191512,
-      hairStyle: 'curly',
-      eye: 0x3a2a1e,
-      kit: 0xf5c518,
-      kitStyle: 'plain',
-      accent: 0x1c7a45,
-      shorts: 0x2f7fd0,
-      sock: 0xffffff,
-      shoe: 0x3fa34d,
-      number: '۱۰'
+      identity: 'dinho', skin: 0x945939, hair: 0x211916, eye: 0x4b2e24,
+      kit: 0xf4bd1d, accent: 0x177c50, trim: 0xeaffaa, shorts: 0x2357bb, sock: 0xf5f3e4,
+      shoe: 0x263144, number: '10', shirtName: 'RONALDINHO'
     }
   },
   messi: {
@@ -65,17 +47,9 @@ export const CHARACTERS = {
     short: 'مسی',
     tag: 'آرام و دریبل‌زن',
     look: {
-      skin: 0xf6cfa8,
-      hair: 0x4a3220,
-      hairStyle: 'side',
-      eye: 0x4a3222,
-      kit: 0xf3f8fd,
-      kitStyle: 'stripes',
-      accent: 0x6ec1f0,
-      shorts: 0xf3f8fd,
-      sock: 0xffffff,
-      shoe: 0xff6b4a,
-      number: '۱۰'
+      identity: 'messi', skin: 0xe2a586, hair: 0x51352a, eye: 0x684430,
+      kit: 0xf5f5ec, accent: 0x65b9e3, trim: 0x22354d, shorts: 0x202c3e, sock: 0xf1f4e9,
+      shoe: 0xfa7652, number: '10', shirtName: 'MESSI'
     }
   }
 };
