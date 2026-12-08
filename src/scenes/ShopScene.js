@@ -1,38 +1,38 @@
-// The shop: the kid stands in the top half, turning gently, and whatever the
-// player taps is put on him live before it is bought. The panel below sells
-// hair, glasses, kits, shoes and balls; anything already owned is worn with
-// one tap and can be swapped for another (or taken off) as often as wanted.
+// Equipment is fitted to the current player as soon as an item is previewed.
 
-import * as THREE from 'three';
 import { Scene } from '../scene.js';
 import { createKid } from '../kid.js';
-import { TABS, SLOT_LABEL, itemById, itemsForSlot, resolveOutfit } from '../items.js';
+import { TABS, SLOT_ICON, SLOT_LABEL, itemById, itemsForSlot, resolveOutfit } from '../items.js';
 import {
-  CHARACTERS, state, fa, levelInfo, seasonAtLevel, buyItem, equipItem, ownsItem, save
+  CHARACTERS, state, fa, levelInfo, buyItem, equipItem, ownsItem, save
 } from '../state.js';
 import { clearHUD } from '../hud.js';
-import { el, icon, chip, roundButton, soundButton, toast, PALETTE } from '../ui.js';
+import { defaultEquipment, growthAtLevel } from '../playerAppearance.js';
+import { buildShowcase, displayStand, framePlayer, lightPlayers } from '../playerStage.js';
+import { cssHex } from '../playerGeometry.js';
+import { el, icon, chip, roundButton, soundButton, toast } from '../ui.js';
 import { haptic } from '../haptics.js';
 import { sfx } from '../audio.js';
 import { checkMedals } from '../achievements.js';
 import { LockerScene } from './LockerScene.js';
 
-function hex(value) {
-  return '#' + value.toString(16).padStart(6, '0');
+function swatchFor(slot, colors) {
+  const swatch = el('span', 'rk-swatch');
+  if (colors) {
+    swatch.style.setProperty('--swatch-light', cssHex(colors[0]));
+    swatch.style.setProperty('--swatch-dark', cssHex(colors[1] ?? colors[0]));
+  }
+  swatch.appendChild(icon(colors ? SLOT_ICON[slot] : 'ban', '#fff9ed', 23));
+  return swatch;
 }
 
-function swatchStyle(colors) {
-  const [a, b] = colors;
-  return `linear-gradient(135deg, ${hex(a)} 50%, ${hex(b ?? a)} 50%)`;
-}
-
-/// What the kid wears when a slot is empty, shown on the "own look" card.
-function defaultSwatch(slot, look) {
+function defaultSwatch(slot, equipment) {
+  const item = equipment[slot];
   switch (slot) {
-    case 'hair': return [look.hair, look.hair];
-    case 'kit': return [look.kit, look.shorts];
-    case 'shoes': return [look.shoe, look.shoe];
-    case 'ball': return [0xfdfdfd, 0x222833];
+    case 'hair': return [item.color, item.color];
+    case 'kit': return [item.kit, item.shorts];
+    case 'shoes': return [item.color, item.trim];
+    case 'ball': return [item.base, item.spot];
     default: return null;
   }
 }
@@ -43,29 +43,22 @@ export class ShopScene extends Scene {
     camera.fov = 45;
     camera.updateProjectionMatrix();
 
-    this.season = seasonAtLevel(levelInfo().level);
-    this.root.background = new THREE.Color(hex(this.season.colors.shop));
-    this.root.add(new THREE.HemisphereLight(0xffffff, 0xd9c7a4, 1.4));
-    const key = new THREE.DirectionalLight(0xfff3dc, 2.2);
-    key.position.set(4.5, 9, 7);
-    this.root.add(key);
-    const rim = new THREE.DirectionalLight(0xbfdcff, 0.6);
-    rim.position.set(-6, 4, -5);
-    this.root.add(rim);
-
-    this.buildBackdrop();
-
+    const { level } = levelInfo();
+    this.growth = growthAtLevel(level);
     this.look = CHARACTERS[state.char].look;
+    this.defaults = defaultEquipment(this.look, this.growth);
     this.pending = null;
     this.tab = TABS[0];
     this.time = 0;
     this.happyLeft = 0;
+    lightPlayers(this.root);
+    buildShowcase(this.root, this.look.accent);
 
-    this.kid = createKid(this.look, this.effectiveOutfit());
-    this.kid.setLevel(levelInfo().level);
+    const stand = displayStand(this.root, this.look.accent, 1.34);
+    this.kid = createKid(this.look, this.effectiveOutfit(), level);
+    this.kid.root.position.y = 0.172;
     this.kid.setDirt(state.dirt);
-    this.kid.play('idle');
-    this.root.add(this.kid.root);
+    stand.root.add(this.kid.root);
 
     this.onKey = (event) => this.handleKey(event);
     window.addEventListener('keydown', this.onKey);
@@ -74,71 +67,39 @@ export class ShopScene extends Scene {
     this.selectTab(this.tab);
   }
 
-  buildBackdrop() {
-    const colors = this.season.colors;
-    const floor = new THREE.Mesh(
-      new THREE.CircleGeometry(24, 44),
-      new THREE.MeshStandardMaterial({ color: colors.floor, roughness: 0.95 })
-    );
-    floor.rotation.x = -Math.PI / 2;
-    this.root.add(floor);
-
-    const podium = new THREE.Mesh(
-      new THREE.CylinderGeometry(2.2, 2.4, 0.22, 40),
-      new THREE.MeshStandardMaterial({ color: colors.accent, roughness: 0.7 })
-    );
-    podium.position.y = 0.11;
-    this.root.add(podium);
-
-    const podiumRim = new THREE.Mesh(
-      new THREE.TorusGeometry(2.08, 0.035, 8, 48),
-      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.72 })
-    );
-    podiumRim.rotation.x = Math.PI / 2;
-    podiumRim.position.y = 0.225;
-    this.root.add(podiumRim);
-
-    const wall = new THREE.Mesh(
-      new THREE.PlaneGeometry(40, 18),
-      new THREE.MeshStandardMaterial({ color: colors.wall, roughness: 1 })
-    );
-    wall.position.set(0, 8, -7);
-    this.root.add(wall);
-
-    const stripe = new THREE.Mesh(
-      new THREE.PlaneGeometry(40, 1.4),
-      new THREE.MeshStandardMaterial({ color: colors.accent, roughness: 1 })
-    );
-    stripe.position.set(0, 5.4, -6.98);
-    this.root.add(stripe);
-  }
-
   // ------------------------------------------------------------------- hud
   buildHud() {
     clearHUD();
     const hud = document.getElementById('hud');
 
-    const top = el('div', 'rk-layer rk-shop-top');
-    this.coinsChip = chip({ iconName: 'coins', text: fa(state.coins), iconColor: PALETTE.sun });
-    top.append(
+    this.header = el('header', 'rk-layer rk-shop-top');
+    this.coinsChip = chip({ iconName: 'coins', text: fa(state.coins), iconColor: '#ecce79' });
+    const identity = el('div', 'rk-shop-identity');
+    identity.append(
       roundButton({
         iconName: 'arrow-right', label: 'برگشت به رختکن',
         onPress: () => this.leave()
-      }),
-      el('h2', 'rk-shop-title', `فروشگاه · ${this.season.name}`),
-      this.coinsChip.root,
-      soundButton()
+      })
     );
-    hud.appendChild(top);
+    const label = el('div', '');
+    label.append(
+      el('h1', 'rk-shop-title', 'فروشگاه تجهیزات'),
+      el('span', 'rk-shop-sub', `${CHARACTERS[state.char].short} · ${this.growth.name} · سطح ${fa(this.growth.level)}`)
+    );
+    identity.appendChild(label);
+    const tools = el('div', 'rk-header-tools');
+    tools.append(this.coinsChip.root, soundButton());
+    this.header.append(identity, tools);
+    hud.appendChild(this.header);
 
-    const panel = el('div', 'rk-layer rk-shop');
+    this.panel = el('div', 'rk-layer rk-shop');
 
     this.tabsEl = el('div', 'rk-tabs');
     this.tabButtons = TABS.map((tab) => {
       const button = el('button', 'rk-tab');
       button.type = 'button';
       button.setAttribute('aria-label', tab.label);
-      button.append(icon(tab.icon, PALETTE.ink, 22), el('span', 'rk-tab-label', tab.label));
+      button.append(icon(tab.icon, '#294d42', 19), el('span', 'rk-tab-label', tab.label));
       button.addEventListener('click', () => this.selectTab(tab));
       this.tabsEl.appendChild(button);
       return button;
@@ -148,23 +109,27 @@ export class ShopScene extends Scene {
 
     this.buyBar = el('div', 'rk-buybar');
     this.buyText = el('div', 'rk-buy-text');
-    this.buyButton = el('button', 'rk-primary rk-buy-button', 'بخر');
+    this.buyButton = el('button', 'rk-primary rk-buy-button', 'خرید و استفاده');
     this.buyButton.type = 'button';
     this.buyButton.addEventListener('click', () => this.buy());
     this.buyBar.append(this.buyText, this.buyButton);
 
-    panel.append(this.tabsEl, this.gridEl, this.buyBar);
-    hud.appendChild(panel);
+    this.panel.append(this.tabsEl, this.gridEl, this.buyBar);
+    hud.appendChild(this.panel);
   }
 
   selectTab(tab) {
     this.tab = tab;
     this.tabButtons.forEach((button, index) => {
-      button.classList.toggle('on', TABS[index] === tab);
+      const active = TABS[index] === tab;
+      button.classList.toggle('on', active);
+      button.setAttribute('aria-pressed', String(active));
     });
+    this.gridEl.scrollTop = 0;
     this.applyTabPose();
     this.renderItems();
     this.renderBuyBar();
+    this.resize(this.game.stage.clientWidth, this.game.stage.clientHeight);
   }
 
   /// The ball and the shoes are easiest to judge in motion, so that tab has
@@ -175,8 +140,11 @@ export class ShopScene extends Scene {
   }
 
   renderItems() {
+    const scroll = this.gridEl.scrollTop;
+    const focused = this.gridEl.contains(document.activeElement)
+      ? document.activeElement.getAttribute('aria-label') : null;
     this.gridEl.replaceChildren();
-    const seasonNumber = Math.floor((levelInfo().level - 1) / 6) + 1;
+    const seasonNumber = this.growth.index + 1;
 
     for (const slot of this.tab.slots) {
       if (this.tab.slots.length > 1) {
@@ -190,6 +158,12 @@ export class ShopScene extends Scene {
       for (const item of seasonalItems) grid.appendChild(this.itemCard(item));
       this.gridEl.appendChild(grid);
     }
+    this.gridEl.scrollTop = scroll;
+    if (focused) {
+      const card = [...this.gridEl.querySelectorAll('button')]
+        .find((button) => button.getAttribute('aria-label') === focused);
+      card?.focus({ preventScroll: true });
+    }
   }
 
   ownLookCard(slot) {
@@ -197,17 +171,14 @@ export class ShopScene extends Scene {
     card.type = 'button';
     card.setAttribute('aria-label', `${SLOT_LABEL[slot]} اصلی`);
 
-    const colors = defaultSwatch(slot, this.look);
-    const swatch = el('span', 'rk-swatch');
-    if (colors) swatch.style.background = swatchStyle(colors);
-    else swatch.appendChild(icon('ban', PALETTE.muted, 26));
-
+    const swatch = swatchFor(slot, defaultSwatch(slot, this.defaults));
     const worn = state.equipped[slot] === null && this.pending?.slot !== slot;
     card.classList.toggle('worn', worn);
+    card.setAttribute('aria-pressed', String(worn));
     card.append(
       swatch,
-      el('span', 'rk-item-name', slot === 'glasses' ? 'بدون عینک' : 'اصلی'),
-      el('span', 'rk-item-state', worn ? 'پوشیده' : 'بپوش')
+      el('span', 'rk-item-name', slot === 'glasses' ? 'بدون عینک' : `طرح ${this.growth.gear}`),
+      el('span', 'rk-item-state', worn ? 'فعال' : 'انتخاب')
     );
     card.addEventListener('click', () => this.pickOwnLook(slot));
     return card;
@@ -224,12 +195,12 @@ export class ShopScene extends Scene {
     card.classList.toggle('worn', worn);
     card.classList.toggle('sel', previewing);
 
-    const swatch = el('span', 'rk-swatch');
-    swatch.style.background = swatchStyle(item.swatch);
+    card.setAttribute('aria-pressed', String(worn || previewing));
+    const swatch = swatchFor(item.slot, item.swatch);
 
     let status;
-    if (worn) status = 'پوشیده';
-    else if (owned) status = 'مال توئه';
+    if (worn) status = 'فعال';
+    else if (owned) status = 'خریداری‌شده';
     else status = `${fa(item.price)} سکه`;
 
     const stateEl = el('span', 'rk-item-state', status);
@@ -244,7 +215,7 @@ export class ShopScene extends Scene {
     const pending = this.pending ? itemById(this.pending.id) : null;
     this.buyBar.classList.toggle('on', Boolean(pending));
     if (!pending) {
-      this.buyText.textContent = 'یکی رو بزن تا روی بچه ببینی';
+      this.buyText.textContent = 'برای پیش‌نمایش، یک آیتم انتخاب کن';
       this.buyButton.hidden = true;
       return;
     }
@@ -346,6 +317,7 @@ export class ShopScene extends Scene {
       return;
     }
     if (event.code === 'Enter' || event.code === 'Space') {
+      if (event.target.closest?.('button')) return;
       event.preventDefault();
       this.buy();
     }
@@ -364,23 +336,17 @@ export class ShopScene extends Scene {
   }
 
   resize(width, height) {
-    const camera = this.game.camera;
-    const aspect = Math.max(width / height, 0.2);
-    const scale = 0.8 + Math.min(levelInfo().level, 30) * 0.0125;
-
-    // The kid lives in the band between the header and the panel: about 42% of
-    // the screen's height, centred 31% of the way down.
-    const kidHeight = 5.0 * scale;
-    const visible = (kidHeight * 1.1) / 0.42;
-    const halfFov = THREE.MathUtils.degToRad(camera.fov) / 2;
-    const fromHeight = visible / 2 / Math.tan(halfFov);
-    const fromWidth = (1.25 * scale) / aspect / Math.tan(halfFov);
-    const distance = Math.max(fromHeight, fromWidth);
-
-    const worldVisible = 2 * distance * Math.tan(halfFov);
-    const target = 2.5 * scale - 0.19 * worldVisible;
-    camera.position.set(0, target + 0.5, distance);
-    camera.lookAt(0, target, 0);
+    if (!width || !height) return;
+    const panel = this.panel.getBoundingClientRect();
+    const top = this.header.getBoundingClientRect().bottom + 8;
+    const sideLayout = (width >= 880 && height >= 550) || (width >= 660 && width / height >= 1.45);
+    const x = sideLayout ? panel.right + 12 : 8;
+    const bottom = sideLayout ? height - 26 : panel.top - 7;
+    framePlayer(this.game.camera, { width, height }, {
+      x, y: top,
+      width: Math.max(80, width - x - 12),
+      height: Math.max(80, bottom - top)
+    }, this.kid, { close: this.tab.id === 'hair' || this.tab.id === 'glasses', lift: 0.172 });
   }
 
   dispose() {
