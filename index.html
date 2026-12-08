@@ -2,10 +2,11 @@
 <html lang="fa" dir="rtl">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
-  <meta name="theme-color" content="#43a047">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#142521">
   <title>رختکن فوتبالیستا</title>
   <link rel="stylesheet" href="styles/main.css">
+  <link rel="stylesheet" href="styles/player.css">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="assets/icon-512.png" type="image/png">
   <link rel="apple-touch-icon" href="assets/icon-192.png">
@@ -29,7 +30,7 @@
   </script>
   <script type="module" src="src/main.js"></script>
   <script>
-    if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    if ('serviceWorker' in navigator && window.isSecureContext) {
       window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
     }
   </script>
