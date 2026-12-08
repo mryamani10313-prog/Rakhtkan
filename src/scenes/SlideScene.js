@@ -1,9 +1,10 @@
-// Jigsaw: the sliding puzzle, with the portrait drawn from the same colours
-// the kid is built from so the picture is always the player's own player.
+// The puzzle uses a portrait of the player's current 3D model and outfit.
 
 import * as THREE from 'three';
-import { Scene } from '../scene.js';
-import { CHARACTERS, state, fa, addCoins, addXp, setRecord, save } from '../state.js';
+import { Scene, disposeSceneGraph } from '../scene.js';
+import { createKid } from '../kid.js';
+import { lightPlayers } from '../playerStage.js';
+import { CHARACTERS, state, fa, addCoins, addXp, setRecord, save, currentOutfit, levelInfo } from '../state.js';
 import { clearHUD } from '../hud.js';
 import { el, roundButton, soundButton, sheet, toast, PALETTE } from '../ui.js';
 import { haptic } from '../haptics.js';
@@ -13,145 +14,44 @@ import { checkMedals } from '../achievements.js';
 import { recordGameTime, GAME_TIME_LIMIT_MESSAGE } from '../parentReport.js';
 import { LockerScene } from './LockerScene.js';
 
-function roundRect(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
-}
-
-function hexColor(value) {
-  return '#' + value.toString(16).padStart(6, '0');
-}
-
-/// A flat portrait of the kid, in the same colours as his 3D self.
-function portraitDataUrl(look) {
+function portraitDataUrl(renderer, look, outfit, level) {
   const size = 384;
+  const portrait = new THREE.Scene();
+  portrait.background = new THREE.Color(0x31564b);
+  lightPlayers(portrait);
+  const kid = createKid(look, outfit, level);
+  kid.root.rotation.y = -0.19;
+  portrait.add(kid.root);
+
+  const camera = new THREE.OrthographicCamera(-1.19, 1.19, 1.19, -1.19, 0.1, 20);
+  const center = kid.height - 1.07;
+  camera.position.set(0, center + 0.10, 7);
+  camera.lookAt(0, center, 0);
+  const target = new THREE.WebGLRenderTarget(size, size, { colorSpace: THREE.SRGBColorSpace });
+  const previous = renderer.getRenderTarget();
+  const pixels = new Uint8Array(size * size * 4);
+
+  try {
+    renderer.setRenderTarget(target);
+    renderer.render(portrait, camera);
+    renderer.readRenderTargetPixels(target, 0, 0, size, size, pixels);
+  } finally {
+    renderer.setRenderTarget(previous);
+    target.dispose();
+    disposeSceneGraph(portrait);
+  }
+
   const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
+  canvas.width = canvas.height = size;
   const ctx = canvas.getContext('2d');
-
-  const sky = ctx.createLinearGradient(0, 0, 0, size);
-  sky.addColorStop(0, '#a9e2f5');
-  sky.addColorStop(0.62, '#c9ecdb');
-  sky.addColorStop(1, '#7cc98c');
-  ctx.fillStyle = sky;
-  ctx.fillRect(0, 0, size, size);
-
-  ctx.fillStyle = 'rgba(255, 214, 92, .85)';
-  ctx.beginPath();
-  ctx.arc(size * 0.82, size * 0.16, size * 0.085, 0, Math.PI * 2);
-  ctx.fill();
-
-  // shirt
-  ctx.fillStyle = hexColor(look.kit);
-  roundRect(ctx, size * 0.14, size * 0.64, size * 0.72, size * 0.5, size * 0.12);
-  ctx.fill();
-
-  if (look.kitStyle === 'stripes') {
-    ctx.save();
-    roundRect(ctx, size * 0.14, size * 0.64, size * 0.72, size * 0.5, size * 0.12);
-    ctx.clip();
-    ctx.fillStyle = hexColor(look.accent);
-    for (let i = 0; i < 5; i++) {
-      ctx.fillRect(size * (0.16 + i * 0.15), size * 0.64, size * 0.07, size * 0.5);
-    }
-    ctx.restore();
+  const image = ctx.createImageData(size, size);
+  const stride = size * 4;
+  for (let row = 0; row < size; row++) {
+    const source = (size - row - 1) * stride;
+    image.data.set(pixels.subarray(source, source + stride), row * stride);
   }
-
-  ctx.fillStyle = hexColor(look.accent);
-  roundRect(ctx, size * 0.38, size * 0.62, size * 0.24, size * 0.05, size * 0.02);
-  ctx.fill();
-
-  // head and ears
-  ctx.fillStyle = hexColor(look.skin);
-  ctx.beginPath();
-  ctx.arc(size * 0.5, size * 0.44, size * 0.235, 0, Math.PI * 2);
-  ctx.fill();
-  for (const side of [-1, 1]) {
-    ctx.beginPath();
-    ctx.ellipse(size * (0.5 + side * 0.235), size * 0.46, size * 0.035, size * 0.05, 0, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // hair
-  ctx.fillStyle = hexColor(look.hair);
-  if (look.hairStyle === 'curly') {
-    for (let i = 0; i < 12; i++) {
-      const angle = Math.PI * (1.02 + i * 0.082);
-      ctx.beginPath();
-      ctx.arc(
-        size * 0.5 + Math.cos(angle) * size * 0.2,
-        size * 0.44 + Math.sin(angle) * size * 0.2,
-        size * 0.072, 0, Math.PI * 2
-      );
-      ctx.fill();
-    }
-  } else {
-    ctx.beginPath();
-    ctx.arc(size * 0.5, size * 0.44, size * 0.245, Math.PI * 1.02, Math.PI * 1.98);
-    ctx.closePath();
-    ctx.fill();
-    ctx.beginPath();
-    ctx.ellipse(
-      size * (look.hairStyle === 'side' ? 0.46 : 0.53), size * 0.28,
-      size * 0.21, size * 0.085, look.hairStyle === 'side' ? 0.2 : -0.2, 0, Math.PI * 2
-    );
-    ctx.fill();
-  }
-
-  // face: a white, a coloured iris, a pupil and a catchlight
-  for (const side of [-1, 1]) {
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.ellipse(size * (0.5 + side * 0.085), size * 0.45, size * 0.052, size * 0.065, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = hexColor(look.eye ?? 0x4a3423);
-    ctx.beginPath();
-    ctx.arc(size * (0.5 + side * 0.085), size * 0.45, size * 0.04, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#1b1512';
-    ctx.beginPath();
-    ctx.arc(size * (0.5 + side * 0.085), size * 0.45, size * 0.024, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.arc(
-      size * (0.5 + side * 0.085) + size * 0.013,
-      size * 0.437, size * 0.011, 0, Math.PI * 2
-    );
-    ctx.fill();
-  }
-
-  // eyebrows
-  ctx.strokeStyle = hexColor(look.hair);
-  ctx.lineWidth = size * 0.014;
-  ctx.lineCap = 'round';
-  for (const side of [-1, 1]) {
-    ctx.beginPath();
-    ctx.arc(size * (0.5 + side * 0.085), size * 0.402, size * 0.038, Math.PI * 1.15, Math.PI * 1.85);
-    ctx.stroke();
-  }
-
-  ctx.fillStyle = 'rgba(231, 154, 149, .8)';
-  for (const side of [-1, 1]) {
-    ctx.beginPath();
-    ctx.ellipse(size * (0.5 + side * 0.155), size * 0.52, size * 0.04, size * 0.026, 0, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  ctx.strokeStyle = '#7c3a2c';
-  ctx.lineWidth = size * 0.018;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.arc(size * 0.5, size * 0.5, size * 0.07, Math.PI * 0.18, Math.PI * 0.82);
-  ctx.stroke();
-
-  return canvas.toDataURL();
+  ctx.putImageData(image, 0, 0);
+  return canvas.toDataURL('image/webp', 0.92);
 }
 
 export class SlideScene extends Scene {
@@ -160,7 +60,7 @@ export class SlideScene extends Scene {
     this.board = [0, 1, 2, 3, 4, 5, 6, 7, 8];
     this.moves = 0;
     this.playing = false;
-    this.portrait = portraitDataUrl(CHARACTERS[state.char].look);
+    this.portrait = portraitDataUrl(this.game.renderer, CHARACTERS[state.char].look, currentOutfit(), levelInfo().level);
     this.buildHud();
     this.render();
   }
