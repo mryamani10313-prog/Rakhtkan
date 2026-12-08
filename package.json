@@ -1,0 +1,1 @@
+{"description":"رختکن فوتبالیستا — plain HTML/JS game. This package.json exists only so the payment-seam tests can run under Node; the game itself has no build step and the Android APK is built by .github/workflows/android.yml.","name":"rakhtkan","private":true,"scripts":{"test":"node --test test/billing.test.js"},"type":"module","version":"0.2.3"}
