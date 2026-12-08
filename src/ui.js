@@ -75,19 +75,27 @@ export function chip({ iconName, text, iconColor = PALETTE.ink, onPress = null }
 /// One stat readout: name, bar, number.
 export function statBar({ label, color }) {
   const root = el('div', 'rk-bar');
+  root.setAttribute('role', 'meter');
+  root.setAttribute('aria-label', label);
+  root.setAttribute('aria-valuemin', '0');
+  root.setAttribute('aria-valuemax', '100');
   const fill = el('i', 'rk-bar-fill');
   fill.style.background = color;
   const track = el('span', 'rk-bar-track');
   track.appendChild(fill);
   const value = el('span', 'rk-bar-value', '۰');
   root.append(el('span', 'rk-bar-label', label), track, value);
+  let shown = -1;
 
   return {
     root,
     set(amount) {
-      const safe = Math.max(0, Math.min(100, amount));
-      fill.style.width = `${safe}%`;
-      value.textContent = fa(Math.round(safe));
+      const rounded = Math.round(Math.max(0, Math.min(100, amount)));
+      if (rounded === shown) return;
+      shown = rounded;
+      fill.style.width = `${rounded}%`;
+      root.setAttribute('aria-valuenow', String(rounded));
+      value.textContent = fa(rounded);
     }
   };
 }
@@ -117,12 +125,6 @@ export function actionButton({ iconName, label, tone = PALETTE.green, onPress })
 export function actionBar(buttons) {
   const bar = layer('rk-actions');
   for (const button of buttons) bar.appendChild(button);
-  return bar;
-}
-
-export function topLayer(children) {
-  const bar = layer('rk-top');
-  for (const child of children) bar.appendChild(child);
   return bar;
 }
 
@@ -177,8 +179,12 @@ export function soundButton({ tone = PALETTE.card } = {}) {
 
 /// A card over everything: the food tray, a game's board, a result.
 export function sheet({ title, onClose }) {
+  const previousFocus = document.activeElement;
   const root = el('div', 'rk-sheet');
   const card = el('div', 'rk-sheet-card');
+  card.setAttribute('role', 'dialog');
+  card.setAttribute('aria-modal', 'true');
+  card.setAttribute('aria-label', title);
   const head = el('div', 'rk-sheet-head');
   const closeButton = el('button', 'rk-sheet-close');
   closeButton.type = 'button';
@@ -192,13 +198,32 @@ export function sheet({ title, onClose }) {
   hud().appendChild(root);
 
   const dismiss = () => {
+    if (!root.isConnected) return;
     root.remove();
+    if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
     onClose?.();
   };
   closeButton.addEventListener('click', dismiss);
   root.addEventListener('click', (event) => {
     if (event.target === root) dismiss();
   });
+  root.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss();
+    }
+    if (event.key !== 'Tab') return;
+    const focusable = [...card.querySelectorAll('button, a[href], input, select, textarea, [tabindex]')]
+      .filter((node) => !node.disabled && node.tabIndex >= 0 && node.getClientRects().length);
+    const edge = event.shiftKey ? focusable[0] : focusable[focusable.length - 1];
+    if (document.activeElement === edge) {
+      event.preventDefault();
+      const opposite = event.shiftKey ? focusable[focusable.length - 1] : focusable[0];
+      opposite?.focus();
+    }
+  });
+  closeButton.focus({ preventScroll: true });
 
   return { root, body, close: dismiss };
 }
