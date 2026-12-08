@@ -5,13 +5,16 @@ import * as THREE from 'three';
 import { Scene } from '../scene.js';
 import { createKid } from '../kid.js';
 import {
-  CHARACTERS, SEASONS, state, FOODS, fa, levelInfo, seasonAtLevel,
+  CHARACTERS, MAX_LEVEL, SEASONS, state, FOODS, fa, levelInfo, seasonAtLevel,
   addXp, claimDailySleepXp, addCoins, spendCoins,
   changeStat, save, currentOutfit
 } from '../state.js';
 import { clearHUD } from '../hud.js';
+import { growthAtLevel } from '../playerAppearance.js';
+import { buildShowcase, framePlayer, lightPlayers } from '../playerStage.js';
+import { addMesh, mixColor, surface } from '../playerGeometry.js';
 import {
-  el, icon, chip, statBar, actionButton, actionBar, topLayer,
+  el, icon, chip, statBar, actionButton, actionBar,
   roundButton, soundButton, sheet, toast, pointerToNdc, PALETTE, moodBubble
 } from '../ui.js';
 import { haptic } from '../haptics.js';
@@ -48,23 +51,13 @@ export class LockerScene extends Scene {
     camera.fov = 45;
     camera.updateProjectionMatrix();
 
-    this.root.background = new THREE.Color('#dfeede');
-    this.root.add(new THREE.HemisphereLight(0xffffff, 0xc4d6c6, 1.35));
-
-    const key = new THREE.DirectionalLight(0xfff3dc, 2.2);
-    key.position.set(4.5, 9, 7);
-    this.root.add(key);
-
-    const rim = new THREE.DirectionalLight(0xbfdcff, 0.7);
-    rim.position.set(-6, 4, -5);
-    this.root.add(rim);
-
-    this.season = seasonAtLevel(levelInfo().level);
-    this.root.background = new THREE.Color(this.season.colors.wall);
+    const { level } = levelInfo();
+    this.season = seasonAtLevel(level);
+    this.displayedLevel = level;
+    lightPlayers(this.root);
     this.buildRoom();
 
-    this.kid = createKid(CHARACTERS[state.char].look, currentOutfit());
-    this.kid.setLevel(levelInfo().level);
+    this.kid = createKid(CHARACTERS[state.char].look, currentOutfit(), level);
     this.kid.setDirt(state.dirt);
     this.kid.play('idle');
     this.root.add(this.kid.root);
@@ -100,64 +93,47 @@ export class LockerScene extends Scene {
   // ------------------------------------------------------------------ room
   buildRoom() {
     const colors = this.season.colors;
-    const floor = new THREE.Mesh(
-      new THREE.CircleGeometry(24, 44),
-      new THREE.MeshStandardMaterial({ color: colors.floor, roughness: 0.95 })
-    );
-    floor.rotation.x = -Math.PI / 2;
-    this.root.add(floor);
+    buildShowcase(this.root, colors.door);
 
-    const mat = new THREE.Mesh(
-      new THREE.CircleGeometry(3.4, 40),
-      new THREE.MeshStandardMaterial({ color: colors.field, roughness: 1 })
-    );
+    const mat = addMesh(this.root, new THREE.CircleGeometry(2.82, 64),
+      surface(mixColor(0x112c2a, colors.field, 0.25), { roughness: 0.97 }), 0, 0.008);
     mat.rotation.x = -Math.PI / 2;
-    mat.position.y = 0.008;
-    this.root.add(mat);
+    const border = addMesh(this.root, new THREE.RingGeometry(2.73, 2.754, 64),
+      new THREE.MeshBasicMaterial({ color: 0x6b9a82, opacity: 0.45, transparent: true }), 0, 0.011);
+    border.rotation.x = -Math.PI / 2;
 
-    const wall = new THREE.Mesh(
-      new THREE.PlaneGeometry(40, 18),
-      new THREE.MeshStandardMaterial({ color: colors.wall, roughness: 1 })
-    );
-    wall.position.set(0, 8, -7);
-    this.root.add(wall);
+    addMesh(this.root, new THREE.BoxGeometry(5.2, 0.17, 0.9),
+      surface(0x223633), 0, 0.087, -6.39);
+    const lockerBody = surface(mixColor(0x142825, colors.locker, 0.32), { roughness: 0.72 });
+    const lockerDoor = surface(mixColor(0x253938, colors.door, 0.26), { roughness: 0.61 });
+    const lockerHandle = surface(mixColor(0x97b5a6, colors.accent, 0.28), { roughness: 0.36, metalness: 0.39 });
 
-    const skirting = new THREE.Mesh(
-      new THREE.BoxGeometry(40, 0.55, 0.3),
-      new THREE.MeshStandardMaterial({ color: colors.trim, roughness: 0.8 })
-    );
-    skirting.position.set(0, 0.27, -6.85);
-    this.root.add(skirting);
-
-    const seasonBand = new THREE.Mesh(
-      new THREE.BoxGeometry(40, 0.24, 0.12),
-      new THREE.MeshStandardMaterial({ color: colors.accent, roughness: 0.65 })
-    );
-    seasonBand.position.set(0, 5.45, -6.82);
-    this.root.add(seasonBand);
-
-    const lockerBody = new THREE.MeshStandardMaterial({ color: colors.locker, roughness: 0.65 });
-    const lockerDoor = new THREE.MeshStandardMaterial({ color: colors.door, roughness: 0.55 });
-    const lockerHandle = new THREE.MeshStandardMaterial({
-      color: colors.accent, roughness: 0.35, metalness: 0.5
-    });
+    const benchTop = surface(0x5d5542, { roughness: 0.85 });
+    const benchLeg = surface(0x233535, { metalness: 0.26 });
+    for (const side of [-1, 1]) {
+      const x = side * 4.65;
+      addMesh(this.root, new THREE.BoxGeometry(2.54, 0.14, 0.74), benchTop, x, 0.61, -6.04);
+      for (const offset of [-0.94, 0.94]) {
+        addMesh(this.root, new THREE.BoxGeometry(0.075, 0.54, 0.61), benchLeg, x + offset, 0.28, -6.04);
+      }
+    }
 
     for (let i = -1; i <= 1; i++) {
       const body = new THREE.Mesh(new THREE.BoxGeometry(1.45, 3.4, 0.5), lockerBody);
-      body.position.set(i * 1.62, 1.7, -6.55);
+      body.position.set(i * 1.62, 1.85, -6.55);
       this.root.add(body);
 
       const door = new THREE.Mesh(new THREE.BoxGeometry(1.2, 3.1, 0.08), lockerDoor);
-      door.position.set(i * 1.62, 1.7, -6.27);
+      door.position.set(i * 1.62, 1.85, -6.27);
       this.root.add(door);
 
       const handle = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.32, 0.07), lockerHandle);
-      handle.position.set(i * 1.62 + 0.48, 1.7, -6.2);
+      handle.position.set(i * 1.62 + 0.48, 1.85, -6.2);
       this.root.add(handle);
     }
 
     const ventMaterial = new THREE.MeshStandardMaterial({
-      color: colors.trim, roughness: 0.5, metalness: 0.22
+      color: 0x1d302c, roughness: 0.65
     });
     const vents = new THREE.InstancedMesh(
       new THREE.BoxGeometry(0.38, 0.035, 0.04), ventMaterial, 15
@@ -222,114 +198,53 @@ export class LockerScene extends Scene {
   // ------------------------------------------------------------------- hud
   buildHud() {
     clearHUD();
+    const hud = document.getElementById('hud');
+    const player = CHARACTERS[state.char];
 
-    const row = el('div', 'rk-row rk-primary-row');
+    this.header = el('header', 'rk-layer rk-locker-header');
+    const identity = el('div', 'rk-brand rk-locker-identity');
+    const identityCopy = el('div', '');
+    identityCopy.append(el('h1', '', 'رختکن'), el('span', '', player.name));
+    identity.append(icon('shirt', '#142b24', 21), identityCopy);
     this.coinsChip = chip({
-      iconName: 'coins', text: '۰', iconColor: PALETTE.sun,
+      iconName: 'coins', text: '۰', iconColor: '#ecce79',
       onPress: () => this.openStoreSheet()
     });
+    const tools = el('div', 'rk-header-tools');
+    tools.append(this.coinsChip.root, soundButton(), roundButton({
+      iconName: 'menu', label: 'منوی بیشتر', onPress: () => this.openUtilities()
+    }));
+    this.header.append(identity, tools);
+    hud.appendChild(this.header);
 
-    const levelChip = el('button', 'rk-chip rk-level-chip');
+    this.carePanel = el('aside', 'rk-layer rk-locker-care');
+    const levelChip = el('button', 'rk-level-chip');
     levelChip.type = 'button';
     levelChip.setAttribute('aria-label', 'دیدن مسیر پیشرفت');
     levelChip.addEventListener('click', () => this.openProgress());
-    levelChip.appendChild(icon('star', PALETTE.sun, 18));
-    this.levelText = el('span', 'rk-chip-text', 'سطح ۱');
-    levelChip.appendChild(this.levelText);
+    const levelCopy = el('span', 'rk-level-copy');
+    this.levelText = el('strong', '', 'سطح ۱');
+    this.growthText = el('small', '');
+    levelCopy.append(this.levelText, this.growthText);
     const xpTrack = el('span', 'rk-xp-track');
     this.xpFill = el('i', 'rk-xp-fill');
     xpTrack.appendChild(this.xpFill);
-    levelChip.appendChild(xpTrack);
-
-    row.append(
-      this.coinsChip.root,
-      levelChip,
-      roundButton({
-        iconName: 'shopping-bag',
-        label: 'فروشگاه',
-        tone: '#fff5d6',
-        iconColor: '#a97100',
-        onPress: () => this.openShop()
-      }),
-      roundButton({
-        iconName: 'gamepad-2',
-        label: 'بازی‌ها',
-        onPress: () => this.openGames()
-      })
-    );
-
-    const utilityRow = el('div', 'rk-row rk-utility-row');
-    utilityRow.append(
-      roundButton({
-        iconName: 'calendar-check',
-        label: 'چالش روزانه',
-        tone: PALETTE.coral,
-        iconColor: '#ffffff',
-        onPress: () => this.openDailySheet()
-      }),
-      roundButton({
-        iconName: 'shield',
-        label: 'کلاب',
-        tone: PALETTE.teal,
-        iconColor: '#ffffff',
-        onPress: () => openClub()
-      }),
-      roundButton({
-        iconName: 'medal',
-        label: 'مدال‌ها',
-        tone: '#8a5bd6',
-        iconColor: '#ffffff',
-        onPress: () => this.openMedalSheet()
-      }),
-      roundButton({
-        iconName: 'handshake',
-        label: 'دوستان و تیم',
-        tone: PALETTE.pink,
-        onPress: () => this.openFriendsSheet()
-      }),
-      roundButton({
-        iconName: 'megaphone',
-        label: 'حامی بازی شو',
-        tone: '#6878d8',
-        iconColor: '#ffffff',
-        onPress: () => openSponsorPortal()
-      }),
-      roundButton({
-        iconName: 'shield-check',
-        label: 'گزارش والدین',
-        tone: '#597a63',
-        iconColor: '#ffffff',
-        onPress: () => openParentReport()
-      }),
-      roundButton({
-        iconName: 'user',
-        label: 'حساب آنلاین',
-        tone: '#2f6d94',
-        iconColor: '#ffffff',
-        onPress: () => openAccount()
-      }),
-      roundButton({
-        iconName: 'users',
-        label: 'تغییر بازیکن',
-        onPress: () => this.game.start(SelectScene)
-      }),
-      soundButton()
-    );
+    levelChip.append(icon('trending-up', '#d5f8a2', 20), levelCopy, icon('chevron-left', '#c5e2d1', 15), xpTrack);
 
     const bars = el('div', 'rk-bars');
     this.bars = {
-      hunger: statBar({ label: 'سیری', color: PALETTE.coral }),
-      clean: statBar({ label: 'تمیزی', color: PALETTE.sky }),
-      energy: statBar({ label: 'انرژی', color: PALETTE.teal }),
-      happy: statBar({ label: 'خوشحالی', color: PALETTE.sun })
+      hunger: statBar({ label: 'سیری', color: '#ffa37e' }),
+      clean: statBar({ label: 'تمیزی', color: '#8fcef6' }),
+      energy: statBar({ label: 'انرژی', color: '#c7ed97' }),
+      happy: statBar({ label: 'خوشحالی', color: '#f7ce75' })
     };
-    for (const statKey of STAT_KEYS) bars.appendChild(this.bars[statKey].root);
+    for (const key of STAT_KEYS) bars.appendChild(this.bars[key].root);
 
-    this.dialogueBubble = moodBubble('روی من بزن تا باهات حرف بزنم!');
+    this.dialogueBubble = moodBubble('روی بازیکن بزن تا باهات حرف بزنه');
     this.dialogueBubble.root.setAttribute('role', 'status');
     this.dialogueBubble.root.setAttribute('aria-live', 'polite');
-    const top = topLayer([row, utilityRow, bars, this.dialogueBubble.root]);
-    top.classList.add('rk-locker-top');
+    this.carePanel.append(levelChip, bars, this.dialogueBubble.root);
+    hud.appendChild(this.carePanel);
 
     this.showerButton = actionButton({
       iconName: 'shower-head', label: 'حمام', tone: PALETTE.sky,
@@ -344,7 +259,7 @@ export class LockerScene extends Scene {
       onPress: () => this.startSleep()
     });
 
-    actionBar([
+    const actions = actionBar([
       actionButton({
         iconName: 'utensils', label: 'غذا', tone: PALETTE.coral,
         onPress: () => this.openFood()
@@ -357,9 +272,47 @@ export class LockerScene extends Scene {
       this.trainButton,
       this.sleepButton
     ]);
+    const links = el('div', 'rk-locker-links');
+    for (const [symbol, title, onPress] of [
+      ['gamepad-2', 'بازی‌ها', () => this.openGames()],
+      ['shopping-bag', 'فروشگاه', () => this.openShop()],
+      ['calendar-check', 'چالش روزانه', () => this.openDailySheet()]
+    ]) {
+      const button = el('button', 'rk-locker-link');
+      button.type = 'button';
+      button.append(icon(symbol, symbol === 'gamepad-2' ? '#183127' : '#d9e8df', 18), el('span', '', title));
+      button.addEventListener('click', onPress);
+      links.appendChild(button);
+    }
+    this.dock = el('div', 'rk-layer rk-locker-dock');
+    this.dock.append(links, actions);
+    hud.appendChild(this.dock);
 
     this.buildSponsorBanner();
-    this.refresh();
+  }
+
+  openUtilities() {
+    const tray = sheet({ title: 'بیشتر' });
+    const menu = el('div', 'rk-more-menu');
+    for (const [symbol, label, action] of [
+      ['users', 'تغییر بازیکن', () => this.game.start(SelectScene)],
+      ['shield', 'کلاب', () => openClub()],
+      ['handshake', 'دوستان و تیم', () => this.openFriendsSheet()],
+      ['medal', 'مدال‌ها', () => this.openMedalSheet()],
+      ['user', 'حساب آنلاین', () => openAccount()],
+      ['shield-check', 'گزارش والدین', () => openParentReport()],
+      ['megaphone', 'حامی بازی شو', () => openSponsorPortal()]
+    ]) {
+      const button = el('button', 'rk-more-action');
+      button.type = 'button';
+      button.append(icon(symbol, '#39715e', 22), el('span', '', label));
+      button.addEventListener('click', () => {
+        tray.close();
+        action();
+      });
+      menu.appendChild(button);
+    }
+    tray.body.appendChild(menu);
   }
 
   // One small sponsor banner fixed at the very bottom of the locker screen,
@@ -370,6 +323,7 @@ export class LockerScene extends Scene {
     this.bannerToken = (this.bannerToken || 0) + 1;
     const token = this.bannerToken;
     const banner = el('div', 'rk-layer rk-sponsor-banner');
+    banner.hidden = true;
     banner.setAttribute('role', 'complementary');
     banner.setAttribute('aria-label', 'تبلیغات حامی بازی');
     banner.append(
@@ -395,8 +349,10 @@ export class LockerScene extends Scene {
     }
     if (token !== this.bannerToken || !banner.isConnected || state.pro) return;
     if (!ads.length) {
-      banner.remove();
-      this.sponsorBanner = null;
+      if (!banner.hidden) {
+        banner.hidden = true;
+        this.game.resize();
+      }
       return;
     }
     const ad = ads[Math.floor(Math.random() * ads.length)];
@@ -428,12 +384,28 @@ export class LockerScene extends Scene {
     }
     wrap.appendChild(media);
     banner.querySelector('.rk-sponsor-banner-title').textContent = ad.title;
+    if (banner.hidden) {
+      banner.hidden = false;
+      this.game.resize();
+    }
   }
 
   refresh() {
-    this.coinsChip.set(fa(state.coins));
+    if (this.game.scene !== this) return;
     const info = levelInfo();
+    if (this.season !== seasonAtLevel(info.level)) {
+      this.game.start(LockerScene);
+      return;
+    }
+    if (this.displayedLevel !== info.level) {
+      this.displayedLevel = info.level;
+      this.kid.setLevel(info.level);
+      this.game.resize();
+    }
+    const growth = growthAtLevel(info.level);
+    this.coinsChip.set(fa(state.coins));
     this.levelText.textContent = `سطح ${fa(info.level)}`;
+    this.growthText.textContent = `${growth.name} · ${fa(growth.age)} سال`;
     this.xpFill.style.width = `${Math.round(info.progress * 100)}%`;
     this.kid.setDirt(state.dirt);
     this.refreshBars();
@@ -451,11 +423,12 @@ export class LockerScene extends Scene {
 
     const summary = el('div', 'rk-progress-summary');
     const current = el('div', 'rk-progress-current');
+    const growth = growthAtLevel(info.level);
     current.append(
-      el('strong', '', `سطح ${fa(info.level)} از ${fa(30)}`),
-      el('span', 'rk-season-range', currentSeason.name)
+      el('strong', '', `سطح ${fa(info.level)} از ${fa(MAX_LEVEL)}`),
+      el('span', 'rk-season-range', `${growth.name} · ${fa(growth.age)} سال`)
     );
-    const distance = info.level >= 30
+    const distance = info.level >= MAX_LEVEL
       ? 'به قلهٔ مسیر رسیدی!'
       : `تا سطح بعدی ${fa(Math.max(0, info.need - info.into))} امتیاز تجربه مانده`;
     const track = el('div', 'rk-progress-track');
@@ -502,7 +475,11 @@ export class LockerScene extends Scene {
         el('span', '', `جایزه: ${season.reward.label} و ${fa(season.reward.coins)} سکه · ${rewardStatus}`)
       );
 
-      card.append(heading, levels, rivalRow, trainingRow, rewardRow);
+      const firstAge = growthAtLevel(season.start);
+      const lastAge = growthAtLevel(season.end);
+      const appearance = el('p', 'rk-season-detail rk-season-appearance',
+        `${firstAge.name} · ${fa(firstAge.age)} تا ${fa(lastAge.age)} سال · تجهیزات ${firstAge.gear}`);
+      card.append(heading, appearance, levels, rivalRow, trainingRow, rewardRow);
       chapters.appendChild(card);
     }
     tray.body.append(summary, chapters);
@@ -513,8 +490,6 @@ export class LockerScene extends Scene {
     const result = knownResult || addXp(amount);
     checkMedals();
     if (result.leveledUp) {
-      this.kid.setLevel(result.after);
-      this.game.resize();
       this.kid.play('happy', 1.4);
       this.busy = 1.4;
       haptic('impact');
@@ -732,6 +707,7 @@ export class LockerScene extends Scene {
 
     challenge = { phase: 'ready', elapsed: 0, attempts: 0, hits: 0, nextAttemptAt: 0, score, marker, hint, button };
     this.focusChallenge = challenge;
+    button.focus({ preventScroll: true });
   }
 
   startFocusChallenge(challenge) {
@@ -961,12 +937,14 @@ export class LockerScene extends Scene {
       return;
     }
     if (open) {
-      if (this.focusChallenge && ['Space', 'Enter', 'KeyW'].includes(event.code)) {
+      if (this.focusChallenge && (event.code === 'KeyW'
+        || (['Space', 'Enter'].includes(event.code) && !event.target.closest?.('button')))) {
         event.preventDefault();
         this.pressFocusChallenge();
       }
       return;
     }
+    if (event.code === 'Space' && event.target.closest?.('button')) return;
 
     const actions = {
       Space: () => this.tapKid(),
@@ -1064,27 +1042,14 @@ export class LockerScene extends Scene {
   }
 
   resize(width, height) {
-    const camera = this.game.camera;
-    const aspect = Math.max(width / height, 0.2);
-    const scale = 0.8 + Math.min(levelInfo().level, 30) * 0.0125;
-    const top = 4.8 * scale;
-
-    // Headroom for the stat bars above and the action row below, and enough
-    // width that a tall phone still shows his whole head once he has grown.
-    const halfHeight = (top + 2.3) / 2;
-    const halfWidth = 0.95 * scale + 0.35;
-    const halfFov = THREE.MathUtils.degToRad(camera.fov) / 2;
-    const hudTop = height < 560 ? 148 : (aspect < 0.85 ? 190 : 176);
-    const hudBottom = height < 560 ? 94 : 160;
-    const availableHeight = Math.max(height * 0.35, height - hudTop - hudBottom);
-    const characterHeight = height * top / (top + 2.3);
-    const minimumMargin = height < 560 ? 1.55 : (width < 600 && aspect < 0.85 ? 1.42 : 1.12);
-    const frameMargin = Math.max(minimumMargin, characterHeight / availableHeight * 1.08);
-    const distance = Math.max(halfHeight, halfWidth / aspect) / Math.tan(halfFov) * frameMargin;
-
-    const center = (top - 0.1) / 2 + 0.18;
-    camera.position.set(0, center + 1.15, distance);
-    camera.lookAt(0, center + 0.15, 0);
+    const sidePanel = (width >= 880 && height >= 580) || (width >= 700 && width / height >= 1.65);
+    const top = (sidePanel ? this.header : this.carePanel).getBoundingClientRect().bottom + 4;
+    const bottom = this.dock.getBoundingClientRect().top - 8;
+    const x = sidePanel ? width * 0.07 : width * 0.055;
+    framePlayer(this.game.camera, { width, height }, {
+      x, y: top, width: sidePanel ? width * 0.73 : width * 0.89,
+      height: Math.max(80, bottom - top)
+    }, this.kid);
   }
 
   dispose() {
