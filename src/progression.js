@@ -37,6 +37,8 @@ export const SEASONS = [
   }
 ];
 
+export const MAX_LEVEL = SEASONS[SEASONS.length - 1].end;
+
 export function seasonAtLevel(level) {
   return SEASONS.find((season) => level >= season.start && level <= season.end) || SEASONS[SEASONS.length - 1];
 }
