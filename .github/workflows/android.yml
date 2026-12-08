@@ -20,8 +20,8 @@ permissions:
   contents: read
 
 env:
-  APP_VERSION_NAME: 0.2.2
-  APP_VERSION_CODE: 5
+  APP_VERSION_NAME: 0.2.3
+  APP_VERSION_CODE: 6
   KEYSTORE_FILE: rakhtkan-release.jks
 
 jobs:
@@ -68,6 +68,15 @@ jobs:
           npx cap init "رختکن فوتبالیستا" com.rakhtkan.game --web-dir www
           npx cap add android
           npx cap sync android
+
+      # The Myket Billing plugin lives in android/ in this repo; it is wired
+      # into the throw-away project here (plugin class, MainActivity
+      # registration, Maven repo, billing dependency, manifest placeholders).
+      - name: Install the Myket Billing plugin
+        run: |
+          python3 "$GITHUB_WORKSPACE/.github/scripts/patch-billing.py" \
+            "$RUNNER_TEMP/app/android" \
+            "$GITHUB_WORKSPACE/android/RakhtkanBillingPlugin.java"
 
       - name: Bring back the signing key made by an earlier run
         if: steps.key.outputs.signed == 'true'
