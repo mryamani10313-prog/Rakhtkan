@@ -20,8 +20,8 @@ permissions:
   contents: read
 
 env:
-  APP_VERSION_NAME: 0.2.3
-  APP_VERSION_CODE: 6
+  APP_VERSION_NAME: 0.2.4
+  APP_VERSION_CODE: 7
   KEYSTORE_FILE: rakhtkan-release.jks
 
 jobs:
@@ -77,6 +77,19 @@ jobs:
           python3 "$GITHUB_WORKSPACE/.github/scripts/patch-billing.py" \
             "$RUNNER_TEMP/app/android" \
             "$GITHUB_WORKSPACE/android/RakhtkanBillingPlugin.java"
+
+      # Launcher icon: replace the default Capacitor icons with the game's
+      # high-quality icon at every density (Myket rejected the old icon).
+      - name: Install the launcher icon
+        run: |
+          RES="$RUNNER_TEMP/app/android/app/src/main/res"
+          for pair in "mdpi 48 108" "hdpi 72 162" "xhdpi 96 216" "xxhdpi 144 324" "xxxhdpi 192 432"; do
+            set -- $pair
+            convert "$GITHUB_WORKSPACE/assets/icon-512.png" -resize ${2}x${2} "$RES/mipmap-$1/ic_launcher.png"
+            convert "$GITHUB_WORKSPACE/assets/icon-512.png" -resize ${2}x${2} "$RES/mipmap-$1/ic_launcher_round.png"
+            convert "$GITHUB_WORKSPACE/assets/icon-512.png" -resize ${3}x${3} "$RES/mipmap-$1/ic_launcher_foreground.png"
+          done
+          ls -l "$RES"/mipmap-xxxhdpi/
 
       - name: Bring back the signing key made by an earlier run
         if: steps.key.outputs.signed == 'true'
