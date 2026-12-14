@@ -83,6 +83,7 @@ function installBridge(plugin) {
         });
     },
   };
+  try { window.dispatchEvent(new CustomEvent('rakhtkan-billing-ready')); } catch (e) { /* Node tests */ }
   restoreOwned(plugin);
 }
 
