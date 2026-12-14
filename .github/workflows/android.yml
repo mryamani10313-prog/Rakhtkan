@@ -82,14 +82,21 @@ jobs:
       # high-quality icon at every density (Myket rejected the old icon).
       - name: Install the launcher icon
         run: |
-          RES="$RUNNER_TEMP/app/android/app/src/main/res"
-          for pair in "mdpi 48 108" "hdpi 72 162" "xhdpi 96 216" "xxhdpi 144 324" "xxxhdpi 192 432"; do
-            set -- $pair
-            convert "$GITHUB_WORKSPACE/assets/icon-512.png" -resize ${2}x${2} "$RES/mipmap-$1/ic_launcher.png"
-            convert "$GITHUB_WORKSPACE/assets/icon-512.png" -resize ${2}x${2} "$RES/mipmap-$1/ic_launcher_round.png"
-            convert "$GITHUB_WORKSPACE/assets/icon-512.png" -resize ${3}x${3} "$RES/mipmap-$1/ic_launcher_foreground.png"
-          done
-          ls -l "$RES"/mipmap-xxxhdpi/
+          pip install --quiet pillow
+          RES="$RUNNER_TEMP/app/android/app/src/main/res" python3 - <<'PYEOF'
+          import os
+          from PIL import Image
+          src = Image.open(os.path.join(os.environ['GITHUB_WORKSPACE'], 'assets/icon-512.png')).convert('RGB')
+          res = os.environ['RES']
+          for density, icon, fg in [('mdpi',48,108),('hdpi',72,162),('xhdpi',96,216),('xxhdpi',144,324),('xxxhdpi',192,432)]:
+              d = os.path.join(res, 'mipmap-' + density)
+              os.makedirs(d, exist_ok=True)
+              src.resize((icon, icon), Image.LANCZOS).save(os.path.join(d, 'ic_launcher.png'))
+              src.resize((icon, icon), Image.LANCZOS).save(os.path.join(d, 'ic_launcher_round.png'))
+              src.resize((fg, fg), Image.LANCZOS).save(os.path.join(d, 'ic_launcher_foreground.png'))
+          print('launcher icons installed')
+          PYEOF
+          ls -l "$RUNNER_TEMP/app/android/app/src/main/res/mipmap-xxxhdpi/"
 
       - name: Bring back the signing key made by an earlier run
         if: steps.key.outputs.signed == 'true'
