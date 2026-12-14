@@ -202,5 +202,7 @@ export function openStore({ onClose } = {}) {
     render();
   };
 
+  const onBillingReady = () => { if (tray.root.isConnected) render(); };
+  window.addEventListener('rakhtkan-billing-ready', onBillingReady);
   render();
 }
