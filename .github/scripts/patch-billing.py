@@ -75,7 +75,11 @@ def patch_main_activity(android_dir, plugin_path):
     anchor = "super.onCreate(savedInstanceState);"
     if anchor in text:
         # Capacitor 7+ template: onCreate already exists.
-        text = text.replace(anchor, anchor + "\n        registerPlugin(RakhtkanBillingPlugin.class);", 1)
+        # registerPlugin MUST run before super.onCreate: BridgeActivity
+        # builds the Capacitor bridge (and loads plugins) inside onCreate,
+        # so registering afterwards leaves the plugin invisible to JS and
+        # the buy buttons disabled (the Myket review rejection).
+        text = text.replace(anchor, "registerPlugin(RakhtkanBillingPlugin.class);\n        " + anchor, 1)
     else:
         # Capacitor 6 template: MainActivity is an empty subclass, so add
         # the onCreate that registers the plugin.
@@ -85,8 +89,8 @@ def patch_main_activity(android_dir, plugin_path):
         on_create = """
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
         registerPlugin(RakhtkanBillingPlugin.class);
+        super.onCreate(savedInstanceState);
     }
 """
         # Insert before the final closing brace of the class.
