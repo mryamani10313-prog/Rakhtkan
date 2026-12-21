@@ -182,9 +182,15 @@ export function openStore({ onClose } = {}) {
   const pay = async (id) => {
     busy = true;
     tray.root.classList.add('paying');
-    const status = await purchase(id);
-    busy = false;
-    tray.root.classList.remove('paying');
+    let status;
+    try {
+      status = await purchase(id);
+    } catch (error) {
+      status = 'error';
+    } finally {
+      busy = false;
+      tray.root.classList.remove('paying');
+    }
     if (!tray.root.isConnected) return;
     if (status === 'ok') {
       if (grantProduct(id)) {
@@ -195,9 +201,9 @@ export function openStore({ onClose } = {}) {
     } else if (status === 'cancel') {
       toast('خرید لغو شد');
     } else if (status === 'unavailable') {
-      toast('درگاه پرداخت هنوز به بازی وصل نشده است');
+      toast('مایکت روی گوشی نصب نیست؛ اول مایکت رو نصب کن، بعد دوباره امتحان کن');
     } else {
-      toast('پرداخت انجام نشد؛ دوباره امتحان کنید');
+      toast('پرداخت انجام نشد؛ اینترنت و برنامهٔ مایکت رو چک کن و دوباره امتحان کن');
     }
     render();
   };

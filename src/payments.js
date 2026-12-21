@@ -73,10 +73,19 @@ export function purchase(id) {
   if (!native) return Promise.resolve('unavailable');
 
   return new Promise((resolve) => {
+    let done = false;
     const finish = (status) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
       delete window.rakhtkanBillingResult;
-      resolve(status === 'ok' || status === 'cancel' ? status : 'error');
+      resolve(status === 'ok' || status === 'cancel' || status === 'unavailable'
+        ? status : 'error');
     };
+    // The native side answers with its own timeout too; this is the last
+    // line of defence so the store can never hang on a dead bridge.
+    const timer = setTimeout(() => finish('error'), 320000);
+    if (typeof timer.unref === 'function') timer.unref();
     window.rakhtkanBillingResult = (productId, status) => {
       if (productId === id) finish(status);
     };

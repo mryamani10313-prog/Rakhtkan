@@ -20,8 +20,8 @@ permissions:
   contents: read
 
 env:
-  APP_VERSION_NAME: 0.2.4
-  APP_VERSION_CODE: 7
+  APP_VERSION_NAME: 0.2.5
+  APP_VERSION_CODE: 8
   KEYSTORE_FILE: rakhtkan-release.jks
 
 jobs:

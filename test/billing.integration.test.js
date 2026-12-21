@@ -109,3 +109,32 @@ test('no billing bridge: buttons disabled state (paymentMode unavailable)', asyn
   assert.equal(payments.paymentMode(), 'unavailable');
   assert.equal(await payments.purchase('coins-500'), 'unavailable');
 });
+
+test('myket not installed (unavailable): grants nothing, no crash', async () => {
+  globalThis.localStorage = makeStorage(); globalThis.window = {};
+  const { state } = await import('../src/state.js');
+  const payments = await import('../src/payments.js');
+  reset(state);
+  await loadBridge(plugin('unavailable'));
+  for (const id of IDS) {
+    const status = await payments.purchase(id);
+    assert.equal(status, 'unavailable', id);
+    if (status === 'ok') payments.grantProduct(id);
+  }
+  assert.equal(state.coins, 0); assert.equal(state.pro, false);
+  assert.deepEqual(state.purchases, []); assert.deepEqual(state.owned, []);
+});
+
+test('restore rejecting (setup failure) never breaks purchase flow', async () => {
+  globalThis.localStorage = makeStorage(); globalThis.window = {};
+  const { state } = await import('../src/state.js');
+  const payments = await import('../src/payments.js');
+  reset(state);
+  const broken = plugin('ok');
+  broken.restore = async () => { throw new Error('billing setup failed'); };
+  await loadBridge(broken);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(await payments.purchase('coins-500'), 'ok');
+  assert.equal(payments.grantProduct('coins-500'), true);
+  assert.equal(state.coins, 500);
+});

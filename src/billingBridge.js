@@ -9,7 +9,8 @@
 //
 // Flow:
 //   - purchase(id): the native plugin opens the Myket payment sheet and
-//     resolves { status: 'ok' | 'cancel' | 'error' }. Only 'ok' means
+//     resolves { status: 'ok' | 'cancel' | 'error' | 'unavailable' }.
+//     Only 'ok' means
 //     Myket took the money (and, for coins, already consumed the purchase),
 //     so only 'ok' is handed to window.rakhtkanBillingResult as 'ok'.
 //     Anything else — a cancel, a failure, a rejected call — becomes
@@ -69,7 +70,8 @@ function installBridge(plugin) {
       Promise.resolve()
         .then(() => plugin.purchase({ productId }))
         .then((answer) => {
-          const status = answer && (answer.status === 'ok' || answer.status === 'cancel')
+          const status = answer && (answer.status === 'ok' || answer.status === 'cancel'
+            || answer.status === 'unavailable')
             ? answer.status
             : 'error';
           if (typeof window.rakhtkanBillingResult === 'function') {
