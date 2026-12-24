@@ -47,7 +47,7 @@ async function waitForPlugin() {
     if (plugin) {
       try {
         const answer = await plugin.ping();
-        if (answer && answer.ok) return plugin;
+        if (answer && answer.ok) return { plugin, store: answer.store };
       } catch (error) {
         // The bridge exists in the page but the native side is not ready
         // yet (or this is not a Capacitor build): keep waiting a little.
@@ -64,8 +64,9 @@ async function waitForPlugin() {
   return null;
 }
 
-function installBridge(plugin) {
+function installBridge(plugin, store) {
   window.RakhtkanBilling = {
+    store: store === 'bazaar' ? 'bazaar' : 'myket',
     purchase(productId) {
       Promise.resolve()
         .then(() => plugin.purchase({ productId }))
@@ -104,7 +105,7 @@ async function restoreOwned(plugin) {
 }
 
 waitForPlugin()
-  .then((plugin) => {
-    if (plugin) installBridge(plugin);
+  .then((found) => {
+    if (found) installBridge(found.plugin, found.store);
   })
   .catch(() => {});

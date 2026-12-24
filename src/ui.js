@@ -243,6 +243,13 @@ export function toast(message) {
   toastTimer = setTimeout(() => box.classList.remove('on'), 2100);
 }
 
+/// Hides any visible toast now (e.g. «سکه کم داری» must not follow the
+/// player onto the next shop tab).
+export function hideToast() {
+  clearTimeout(toastTimer);
+  document.getElementById('rk-toast')?.classList.remove('on');
+}
+
 /// Turns a tap on the canvas into a normalized device coordinate.
 export function pointerToNdc(event, renderer) {
   const rect = renderer.domElement.getBoundingClientRect();

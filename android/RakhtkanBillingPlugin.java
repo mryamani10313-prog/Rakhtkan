@@ -126,6 +126,7 @@ public class RakhtkanBillingPlugin extends Plugin {
         try {
             JSObject result = new JSObject();
             result.put("ok", true);
+            result.put("store", "myket");
             call.resolve(result);
         } catch (Throwable t) {
             Log.e(TAG, "ping failed", t);

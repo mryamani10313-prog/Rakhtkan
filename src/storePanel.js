@@ -8,7 +8,7 @@ import {
   PRODUCTS, COIN_PRODUCTS, PACK_PRODUCTS
 } from './products.js';
 import {
-  purchase, grantProduct, hasProduct, paymentMode, priceText,
+  purchase, grantProduct, hasProduct, paymentMode, priceText, storeName,
   adsEnabled, rewardedAdAvailable, showRewardedAd
 } from './payments.js';
 import { sfx } from './audio.js';
@@ -74,11 +74,11 @@ export function openStore({ onClose } = {}) {
       el('b', 'rk-friend-name', 'جایزهٔ تماشای تبلیغ'),
       el('span', 'rk-friend-hint', rewardedAdAvailable()
         ? 'تبلیغ ۱۰ ثانیه‌ای را کامل ببین و ۵ سکه بگیر.'
-        : 'تبلیغ در دسترس نیست.')
+        : 'هنوز شبکهٔ تبلیغاتی به بازی وصل نشده است؛ وقتی وصل شود، تبلیغ جایزه‌دار همین‌جا می‌آید.')
     );
     const button = el('button', 'rk-secondary rk-rewarded-ad-button', rewardedAdAvailable()
       ? 'تماشای تبلیغ و دریافت ۵ سکه'
-      : 'تبلیغ جایزه‌دار پس از اتصال شبکه فعال می‌شود');
+      : 'تبلیغ جایزه‌دار فعلاً فعال نیست');
     button.type = 'button';
     button.disabled = !rewardedAdAvailable();
     button.addEventListener('click', async () => {
@@ -201,9 +201,9 @@ export function openStore({ onClose } = {}) {
     } else if (status === 'cancel') {
       toast('خرید لغو شد');
     } else if (status === 'unavailable') {
-      toast('مایکت روی گوشی نصب نیست؛ اول مایکت رو نصب کن، بعد دوباره امتحان کن');
+      toast(`${storeName()} روی گوشی نصب نیست؛ اول ${storeName()} رو نصب کن، بعد دوباره امتحان کن`);
     } else {
-      toast('پرداخت انجام نشد؛ اینترنت و برنامهٔ مایکت رو چک کن و دوباره امتحان کن');
+      toast(`پرداخت انجام نشد؛ اینترنت و برنامهٔ ${storeName()} رو چک کن و دوباره امتحان کن`);
     }
     render();
   };

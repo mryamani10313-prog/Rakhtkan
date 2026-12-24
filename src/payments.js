@@ -51,6 +51,15 @@ function bridge() {
   return native && typeof native.purchase === 'function' ? native : null;
 }
 
+/// Which store this build sells through, for player-facing messages:
+/// the Bazaar plugin's ping answers store:'bazaar', Myket's 'myket'.
+/// Unknown/web builds keep the Myket wording only as a last resort and
+/// their buy buttons stay disabled anyway.
+export function storeName() {
+  const native = typeof window !== 'undefined' ? window.RakhtkanBilling : null;
+  return native && native.store === 'bazaar' ? 'کافه‌بازار' : 'مایکت';
+}
+
 /// The game never reports a simulated purchase as a real payment.
 export function paymentMode() {
   return bridge() ? 'android' : 'unavailable';

@@ -10,7 +10,7 @@ import { clearHUD } from '../hud.js';
 import { defaultEquipment, growthAtLevel } from '../playerAppearance.js';
 import { buildShowcase, displayStand, framePlayer, lightPlayers } from '../playerStage.js';
 import { cssHex } from '../playerGeometry.js';
-import { el, icon, chip, roundButton, soundButton, toast } from '../ui.js';
+import { el, icon, chip, roundButton, soundButton, toast, hideToast } from '../ui.js';
 import { haptic } from '../haptics.js';
 import { sfx } from '../audio.js';
 import { checkMedals } from '../achievements.js';
@@ -119,6 +119,7 @@ export class ShopScene extends Scene {
   }
 
   selectTab(tab) {
+    hideToast();
     this.tab = tab;
     this.tabButtons.forEach((button, index) => {
       const active = TABS[index] === tab;

@@ -159,3 +159,19 @@ test('restore ignores SKUs the game does not sell', async () => {
   assert.deepEqual(state.purchases, ['pack-party']);
   assert.equal(state.coins, 0);
 });
+
+test('store name follows the build: bazaar ping names Cafe Bazaar, not Myket', async () => {
+  globalThis.localStorage = makeStorage();
+  globalThis.window = {};
+  const payments = await import('../src/payments.js');
+  const bazaar = fakePlugin();
+  bazaar.ping = async () => ({ ok: true, store: 'bazaar' });
+  const bridge = await loadBridge('bazaar-store', bazaar);
+  assert.equal(bridge.store, 'bazaar');
+  assert.equal(payments.storeName(), 'کافه‌بازار');
+
+  const myket = fakePlugin();
+  myket.ping = async () => ({ ok: true, store: 'myket' });
+  await loadBridge('myket-store', myket);
+  assert.equal(payments.storeName(), 'مایکت');
+});

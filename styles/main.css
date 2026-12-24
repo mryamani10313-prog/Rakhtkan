@@ -866,7 +866,10 @@ button { font: inherit; color: inherit; cursor: pointer; border: none; backgroun
 }
 .rk-sponsor-input:focus { outline: 3px solid rgba(47,168,224,.25); border-color: #2fa8e0; }
 .rk-sponsor-message { min-height: 82px; resize: vertical; }
-.rk-sponsor-file { padding: 8px; font-size: .82rem; }
+.rk-sponsor-file-row { display: flex; align-items: center; gap: 10px; }
+.rk-sponsor-file-button { flex: none; padding: 10px 18px; }
+.rk-sponsor-file-name { color: #526576; font-size: .85rem; font-weight: 700; overflow-wrap: anywhere; }
+.rk-sponsor-file-hidden { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .rk-sponsor-preview {
   display: grid; place-items: center; min-height: 110px; max-height: 250px; overflow: hidden; padding: 8px;
   border: 2px dashed #b9c9bf; border-radius: 16px; background: #f4f8f4; color: #748394; text-align: center; font-size: .84rem;

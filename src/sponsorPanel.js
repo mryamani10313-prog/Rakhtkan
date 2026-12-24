@@ -67,15 +67,22 @@ export function openSponsorPortal() {
   message.placeholder = 'یک توضیح کوتاه دربارهٔ برند یا محصول';
   message.setAttribute('aria-label', 'توضیح تبلیغ');
 
-  const file = el('input', 'rk-sponsor-input rk-sponsor-file');
+  const file = el('input', 'rk-sponsor-file-hidden');
   file.type = 'file';
   file.accept = 'image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime';
   file.setAttribute('aria-label', 'انتخاب تصویر یا ویدئوی تبلیغ');
+  const fileButton = el('button', 'rk-secondary rk-sponsor-file-button', 'انتخاب فایل');
+  fileButton.type = 'button';
+  const fileName = el('span', 'rk-sponsor-file-name', 'فایلی انتخاب نشده است');
+  const fileRow = el('div', 'rk-sponsor-file-row');
+  fileRow.append(fileButton, fileName, file);
+  fileButton.addEventListener('click', () => file.click());
   const preview = el('div', 'rk-sponsor-preview', 'پیش‌نمایش فایل پس از انتخاب اینجا دیده می‌شود');
   let selectedFile = null;
 
   file.addEventListener('change', () => {
     selectedFile = file.files?.[0] || null;
+    fileName.textContent = selectedFile ? selectedFile.name : 'فایلی انتخاب نشده است';
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     previewUrl = '';
     preview.replaceChildren();
@@ -87,6 +94,7 @@ export function openSponsorPortal() {
     if (!validType || selectedFile.size > MAX_SPONSOR_MEDIA_BYTES) {
       selectedFile = null;
       file.value = '';
+      fileName.textContent = 'فایلی انتخاب نشده است';
       preview.textContent = 'نوع فایل پشتیبانی نمی‌شود یا حجم آن بیش از ۶ مگابایت است.';
       toast('فقط تصویر، GIF یا ویدئوی مجاز تا ۶ مگابایت انتخاب کن');
       return;
@@ -132,7 +140,7 @@ export function openSponsorPortal() {
     field('نام برند / اسپانسر', sponsorName),
     field('عنوان تبلیغ', title),
     field('توضیح کوتاه', message),
-    field('بنر، عکس، GIF یا ویدئو · حداکثر ۶ مگابایت', file),
+    field('بنر، عکس، GIF یا ویدئو · حداکثر ۶ مگابایت', fileRow),
     preview,
     el('p', 'rk-sponsor-note', 'فرمت‌های مجاز: JPG، PNG، WebP، GIF، MP4، WebM و MOV. متن آزاد یا پیوند بیرونی نمایش داده نمی‌شود تا محیط بازی برای کودکان امن بماند.'),
     gateLabel,
