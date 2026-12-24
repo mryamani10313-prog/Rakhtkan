@@ -1,0 +1,703 @@
+// Cafe Bazaar (Poolakey) billing bridge for رختکن فوتبالیستا.
+//
+// A Capacitor plugin wrapping the official Cafe Bazaar in-app billing SDK
+// (Poolakey 2.3.0, ir.cafebazaar.poolakey). It is used ONLY by the Bazaar
+// build (.github/workflows/android-bazaar.yml); the Myket build keeps using
+// android/RakhtkanBillingPlugin.java and is not touched by this file.
+// Both plugins register under the same Capacitor name "RakhtkanBilling" and
+// speak the same contract to src/billingBridge.js / src/payments.js:
+//   ping()            -> { ok: true, store: 'bazaar', rsaConfigured: bool }
+//   purchase(sku)     -> { status: 'ok' | 'cancel' | 'error' | 'unavailable' }
+//   restore()         -> { owned: [...], recovered: [...] } (rejects on failure)
+//
+// Rules this plugin never breaks (same as the Myket plugin):
+//   - Nothing is reported 'ok' unless Poolakey itself reports a successful,
+//     signature-verified purchase of exactly the requested SKU, in
+//     PURCHASED state, with our developer payload.
+//   - A cancelled purchase reports 'cancel' and grants nothing.
+//   - A failed purchase reports 'error' and grants nothing.
+//   - Coins (consumables) are consumed BEFORE 'ok' is reported, so the game
+//     only grants coins Bazaar has already consumed; a crash between payment
+//     and grant is recovered by restore().
+//   - Pro and the packs (non-consumables) are never consumed: consuming one
+//     would delete the player's ownership in Bazaar.
+//   - NOTHING in here may crash the game: every entry point and every SDK
+//     callback catches Throwable and answers 'error'/'unavailable' instead,
+//     operations are serialized (restore and purchase never overlap inside
+//     the SDK), and connect/purchase/restore all have timeouts.
+//
+// RSA public key: Bazaar shows the app's RSA public key in the developer
+// panel (pishkhan) only after the app exists there, so the first Bazaar
+// build is made with the placeholder below left empty. That build is safe
+// to upload to the panel to create the app/products and read the key, but
+// it must NOT be published for selling: while the key is empty this plugin
+// refuses every purchase with 'unavailable' BEFORE any payment sheet opens,
+// so nobody can be charged for a product the game cannot verify/grant.
+// The publishable build is the same workflow re-run with the panel's RSA
+// public key passed as the `rsa_public_key` input (a public key, not a
+// secret; it ships inside the APK on purpose for signature verification).
+// Local security check is never disabled: there is no server-side purchase
+// verification for this game, so SecurityCheck.Disable must not be used.
+
+package __PACKAGE__;
+
+import android.app.Activity;
+import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+
+import androidx.activity.ComponentActivity;
+import androidx.activity.result.ActivityResultRegistry;
+
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+import ir.cafebazaar.poolakey.Connection;
+import ir.cafebazaar.poolakey.ConnectionState;
+import ir.cafebazaar.poolakey.Payment;
+import ir.cafebazaar.poolakey.config.PaymentConfiguration;
+import ir.cafebazaar.poolakey.config.SecurityCheck;
+import ir.cafebazaar.poolakey.entity.PurchaseInfo;
+import ir.cafebazaar.poolakey.entity.PurchaseState;
+import ir.cafebazaar.poolakey.request.PurchaseRequest;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Queue;
+
+import kotlin.Unit;
+
+@CapacitorPlugin(name = "RakhtkanBilling")
+public class RakhtkanBazaarBillingPlugin extends Plugin {
+
+    private static final String TAG = "RakhtkanBazaarBilling";
+
+    // Cafe Bazaar RSA public key for com.rakhtkan.game, injected at build
+    // time by .github/scripts/patch-bazaar-billing.py from the workflow
+    // input. Empty in the pre-panel build; see the header note.
+    private static final String BAZAAR_RSA_PUBLIC_KEY = "__BAZAAR_RSA_PUBLIC_KEY__";
+
+    private static final String DEVELOPER_PAYLOAD = "rakhtkan-v1";
+    private static final String BAZAAR_PACKAGE = "com.farsitel.bazaar";
+
+    // Must match the SKUs created in the Cafe Bazaar panel, exactly
+    // (case-sensitive). Same six products, same prices as the Myket panel;
+    // prices live in the panel and src/products.js, never here.
+    private static final List<String> SKUS = Arrays.asList(
+            "pro", "coins-500", "coins-1500", "coins-4000", "pack-striker", "pack-party");
+    private static final List<String> CONSUMABLES = Arrays.asList(
+            "coins-500", "coins-1500", "coins-4000");
+
+    private static final long CONNECT_TIMEOUT_MS = 20_000;
+    private static final long PURCHASE_TIMEOUT_MS = 300_000;
+    private static final long RESTORE_TIMEOUT_MS = 60_000;
+
+    private final Object lock = new Object();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private Payment payment;
+    private Connection connection;
+    private boolean connected = false;
+    private boolean connecting = false;
+    private int connectGeneration = 0;
+    private final List<ConnectCallback> waitingForConnect = new ArrayList<>();
+
+    // One SDK operation at a time (restore query/consume chain or one
+    // purchase). Extra work waits in this queue instead of colliding
+    // inside the SDK.
+    private boolean operationBusy = false;
+    private final Queue<Runnable> operationQueue = new ArrayDeque<>();
+
+    // One purchase at a time: the Bazaar sheet already blocks double taps,
+    // and the JS seam holds a single callback per purchase.
+    private PluginCall pendingPurchaseCall;
+    private String pendingPurchaseSku;
+    private Runnable purchaseTimeout;
+    private boolean purchaseHoldsOperation = false;
+
+    private interface ConnectCallback {
+        void onConnect(boolean ok);
+    }
+
+    private static boolean rsaConfigured() {
+        return BAZAAR_RSA_PUBLIC_KEY != null
+                && !BAZAAR_RSA_PUBLIC_KEY.trim().isEmpty()
+                && !BAZAAR_RSA_PUBLIC_KEY.startsWith("__");
+    }
+
+    /// The JS bridge pings this on load to learn whether the native plugin
+    /// is present; it never touches billing, so it is safe to call any time.
+    @PluginMethod
+    public void ping(PluginCall call) {
+        try {
+            JSObject result = new JSObject();
+            result.put("ok", true);
+            result.put("store", "bazaar");
+            result.put("rsaConfigured", rsaConfigured());
+            call.resolve(result);
+        } catch (Throwable t) {
+            Log.e(TAG, "ping failed", t);
+            safeReject(call, "ping failed");
+        }
+    }
+
+    /// Starts the Cafe Bazaar payment sheet for one product. Resolves with
+    /// { status: 'ok' | 'cancel' | 'error' | 'unavailable' }. The call is
+    /// kept alive until Bazaar answers. It never throws and never crashes
+    /// the game.
+    @PluginMethod
+    public void purchase(PluginCall call) {
+        try {
+            String sku = call.getString("productId");
+            if (sku == null || !SKUS.contains(sku)) {
+                safeReject(call, "unknown product: " + sku);
+                return;
+            }
+            synchronized (lock) {
+                if (pendingPurchaseCall != null) {
+                    safeReject(call, "another purchase is already in progress");
+                    return;
+                }
+                pendingPurchaseCall = call;
+                pendingPurchaseSku = sku;
+            }
+            call.setKeepAlive(true);
+            // No RSA key yet (pre-panel build): refuse BEFORE any payment
+            // sheet opens, so nobody is charged for an unverifiable purchase.
+            if (!rsaConfigured()) {
+                Log.e(TAG, "purchase refused: Bazaar RSA public key not configured");
+                finishPendingPurchase("unavailable");
+                return;
+            }
+            // Bazaar app missing/disabled: Poolakey cannot open its payment
+            // sheet. Refuse politely; JS shows a Persian message.
+            if (!isPackageUsable(BAZAAR_PACKAGE)) {
+                finishPendingPurchase("unavailable");
+                return;
+            }
+            synchronized (lock) {
+                purchaseHoldsOperation = true;
+            }
+            enqueueOperation(() -> startPurchase(sku));
+        } catch (Throwable t) {
+            Log.e(TAG, "purchase failed", t);
+            finishPendingPurchase("error");
+        }
+    }
+
+    private void startPurchase(String sku) {
+        ensureConnected(ok -> {
+            try {
+                Activity activity = getActivity();
+                Payment currentPayment;
+                synchronized (lock) {
+                    currentPayment = payment;
+                }
+                if (!ok || currentPayment == null || activity == null
+                        || activity.isFinishing() || activity.isDestroyed()
+                        || !(activity instanceof ComponentActivity)) {
+                    finishPendingPurchase("error");
+                    return;
+                }
+                ActivityResultRegistry registry =
+                        ((ComponentActivity) activity).getActivityResultRegistry();
+                armPurchaseTimeout();
+                runOnUi(() -> {
+                    try {
+                        currentPayment.purchaseProduct(
+                                registry,
+                                new PurchaseRequest(sku, DEVELOPER_PAYLOAD, null),
+                                callback -> {
+                                    callback.purchaseSucceed(info -> {
+                                        onPurchaseSucceeded(info);
+                                        return Unit.INSTANCE;
+                                    });
+                                    callback.purchaseCanceled(() -> {
+                                        finishPendingPurchase("cancel");
+                                        return Unit.INSTANCE;
+                                    });
+                                    callback.purchaseFailed(throwable -> {
+                                        Log.e(TAG, "purchaseFailed", throwable);
+                                        finishPendingPurchase("error");
+                                        return Unit.INSTANCE;
+                                    });
+                                    callback.failedToBeginFlow(throwable -> {
+                                        Log.e(TAG, "failedToBeginFlow", throwable);
+                                        finishPendingPurchase("error");
+                                        return Unit.INSTANCE;
+                                    });
+                                    return Unit.INSTANCE;
+                                });
+                    } catch (Throwable t) {
+                        Log.e(TAG, "purchaseProduct failed", t);
+                        finishPendingPurchase("error");
+                    }
+                });
+            } catch (Throwable t) {
+                Log.e(TAG, "startPurchase failed", t);
+                finishPendingPurchase("error");
+            }
+        });
+    }
+
+    private void onPurchaseSucceeded(PurchaseInfo info) {
+        try {
+            String sku;
+            synchronized (lock) {
+                sku = pendingPurchaseSku;
+            }
+            if (sku == null) return; // already answered (e.g. timed out)
+            if (info == null || !sku.equals(info.getProductId())) {
+                Log.e(TAG, "purchase sku mismatch");
+                finishPendingPurchase("error");
+                return;
+            }
+            if (!DEVELOPER_PAYLOAD.equals(info.getPayload())) {
+                Log.e(TAG, "developer payload mismatch, ignoring purchase");
+                finishPendingPurchase("error");
+                return;
+            }
+            if (info.getPurchaseState() != PurchaseState.PURCHASED) {
+                Log.e(TAG, "purchase not in purchased state: " + info.getPurchaseState());
+                finishPendingPurchase("error");
+                return;
+            }
+            if (CONSUMABLES.contains(sku)) {
+                // Coins first: only after Bazaar confirms the consume does
+                // the game grant them (see the header note).
+                consume(info.getPurchaseToken(), consumed -> {
+                    if (consumed) {
+                        finishPendingPurchase("ok");
+                    } else {
+                        Log.e(TAG, "consume failed after purchase; restore will recover");
+                        finishPendingPurchase("error");
+                    }
+                });
+            } else {
+                // Pro and packs stay owned in Bazaar; never consume them.
+                finishPendingPurchase("ok");
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "onPurchaseSucceeded failed", t);
+            finishPendingPurchase("error");
+        }
+    }
+
+    /// Reports what Bazaar already knows: non-consumables the player owns
+    /// (pro, packs) and consumable purchases that were paid for but never
+    /// consumed — for example the app closed during a coin purchase. The
+    /// consumables are consumed here and returned as `recovered`, so the
+    /// web game can grant them exactly once. Resolves with
+    /// { owned: [...], recovered: [...] }. Never throws.
+    @PluginMethod
+    public void restore(PluginCall call) {
+        try {
+            call.setKeepAlive(true);
+            if (!rsaConfigured()) {
+                safeReject(call, "Bazaar RSA public key not configured");
+                return;
+            }
+            enqueueOperation(() -> startRestore(call));
+        } catch (Throwable t) {
+            Log.e(TAG, "restore failed", t);
+            safeReject(call, "restore failed");
+        }
+    }
+
+    private void startRestore(PluginCall call) {
+        // Answer exactly once, whatever the SDK does, and always free the
+        // operation slot so a later purchase is never stuck behind us.
+        final boolean[] answered = {false};
+        Runnable timeout = () -> {
+            synchronized (lock) {
+                if (answered[0]) return;
+                answered[0] = true;
+            }
+            Log.e(TAG, "restore timed out");
+            safeReject(call, "purchase query timed out");
+            finishOperation();
+        };
+        mainHandler.postDelayed(timeout, RESTORE_TIMEOUT_MS);
+        ensureConnected(ok -> {
+            try {
+                Payment currentPayment;
+                synchronized (lock) {
+                    currentPayment = payment;
+                }
+                if (!ok || currentPayment == null) {
+                    synchronized (lock) {
+                        if (answered[0]) return;
+                        answered[0] = true;
+                    }
+                    mainHandler.removeCallbacks(timeout);
+                    safeReject(call, "billing connect failed");
+                    finishOperation();
+                    return;
+                }
+                currentPayment.getPurchasedProducts(callback -> {
+                    callback.querySucceed(purchases -> {
+                        try {
+                            onRestoreFinished(call, purchases, answered, timeout);
+                        } catch (Throwable t) {
+                            Log.e(TAG, "onRestoreFinished failed", t);
+                            synchronized (lock) {
+                                if (answered[0]) return Unit.INSTANCE;
+                                answered[0] = true;
+                            }
+                            mainHandler.removeCallbacks(timeout);
+                            safeReject(call, "purchase query failed");
+                            finishOperation();
+                        }
+                        return Unit.INSTANCE;
+                    });
+                    callback.queryFailed(throwable -> {
+                        Log.e(TAG, "queryFailed", throwable);
+                        synchronized (lock) {
+                            if (answered[0]) return Unit.INSTANCE;
+                            answered[0] = true;
+                        }
+                        mainHandler.removeCallbacks(timeout);
+                        safeReject(call, "purchase query failed");
+                        finishOperation();
+                        return Unit.INSTANCE;
+                    });
+                    return Unit.INSTANCE;
+                });
+            } catch (Throwable t) {
+                Log.e(TAG, "getPurchasedProducts failed", t);
+                synchronized (lock) {
+                    if (answered[0]) return;
+                    answered[0] = true;
+                }
+                mainHandler.removeCallbacks(timeout);
+                safeReject(call, "purchase query failed");
+                finishOperation();
+            }
+        });
+    }
+
+    private void onRestoreFinished(PluginCall call, List<PurchaseInfo> purchases,
+                                   boolean[] answered, Runnable timeout) {
+        List<String> owned = new ArrayList<>();
+        List<PurchaseInfo> toConsume = new ArrayList<>();
+        if (purchases != null) {
+            for (PurchaseInfo info : purchases) {
+                if (info == null) continue;
+                String sku = info.getProductId();
+                if (!SKUS.contains(sku)) continue;
+                if (!DEVELOPER_PAYLOAD.equals(info.getPayload())) continue;
+                if (info.getPurchaseState() != PurchaseState.PURCHASED) continue;
+                if (CONSUMABLES.contains(sku)) {
+                    toConsume.add(info);
+                } else if (!owned.contains(sku)) {
+                    owned.add(sku);
+                }
+            }
+        }
+        consumeSequentially(toConsume, 0, new ArrayList<>(), recovered -> {
+            synchronized (lock) {
+                if (answered[0]) return;
+                answered[0] = true;
+            }
+            mainHandler.removeCallbacks(timeout);
+            try {
+                JSObject result = new JSObject();
+                result.put("owned", toJsArray(owned));
+                result.put("recovered", toJsArray(recovered));
+                call.resolve(result);
+            } catch (Throwable t) {
+                Log.e(TAG, "restore resolve failed", t);
+                safeReject(call, "restore failed");
+            }
+            finishOperation();
+        });
+    }
+
+    // ------------------------------------------------------------ internals
+
+    private interface ConsumeDone {
+        void onDone(boolean consumed);
+    }
+
+    private void consume(String purchaseToken, ConsumeDone done) {
+        Payment currentPayment;
+        synchronized (lock) {
+            currentPayment = payment;
+        }
+        if (currentPayment == null || purchaseToken == null) {
+            done.onDone(false);
+            return;
+        }
+        final boolean[] answered = {false};
+        try {
+            currentPayment.consumeProduct(purchaseToken, callback -> {
+                callback.consumeSucceed(() -> {
+                    synchronized (lock) {
+                        if (answered[0]) return Unit.INSTANCE;
+                        answered[0] = true;
+                    }
+                    done.onDone(true);
+                    return Unit.INSTANCE;
+                });
+                callback.consumeFailed(throwable -> {
+                    Log.e(TAG, "consumeFailed", throwable);
+                    synchronized (lock) {
+                        if (answered[0]) return Unit.INSTANCE;
+                        answered[0] = true;
+                    }
+                    done.onDone(false);
+                    return Unit.INSTANCE;
+                });
+                return Unit.INSTANCE;
+            });
+        } catch (Throwable t) {
+            Log.e(TAG, "consumeProduct failed", t);
+            synchronized (lock) {
+                if (answered[0]) return;
+                answered[0] = true;
+            }
+            done.onDone(false);
+        }
+    }
+
+    private interface RecoveredDone {
+        void onDone(List<String> recovered);
+    }
+
+    private void consumeSequentially(List<PurchaseInfo> queue, int index,
+                                     List<String> recovered, RecoveredDone done) {
+        if (index >= queue.size()) {
+            done.onDone(recovered);
+            return;
+        }
+        PurchaseInfo info = queue.get(index);
+        consume(info.getPurchaseToken(), consumed -> {
+            // Only a coin purchase Bazaar confirmed consumed is recovered;
+            // a failed consume stays owned in Bazaar and a later restore
+            // retries it, so coins are never granted twice or lost.
+            if (consumed) recovered.add(info.getProductId());
+            consumeSequentially(queue, index + 1, recovered, done);
+        });
+    }
+
+    private boolean isPackageUsable(String packageName) {
+        try {
+            Context context = getContext();
+            if (context == null) return false;
+            return context.getPackageManager()
+                    .getApplicationInfo(packageName, 0).enabled;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /// Runs operations one at a time, in arrival order.
+    private void enqueueOperation(Runnable operation) {
+        synchronized (lock) {
+            if (operationBusy) {
+                operationQueue.add(operation);
+                return;
+            }
+            operationBusy = true;
+        }
+        runOperation(operation);
+    }
+
+    private void runOperation(Runnable operation) {
+        try {
+            operation.run();
+        } catch (Throwable t) {
+            Log.e(TAG, "operation failed", t);
+            finishOperation();
+        }
+    }
+
+    private void finishOperation() {
+        Runnable next;
+        synchronized (lock) {
+            next = operationQueue.poll();
+            if (next == null) operationBusy = false;
+        }
+        if (next != null) runOperation(next);
+    }
+
+    /// Runs `callback` once connected to Bazaar's billing service, with
+    /// ok=false when connecting failed or timed out. A failed connect is
+    /// fully reset, so the next purchase retries from scratch instead of
+    /// reusing a broken connection.
+    private void ensureConnected(ConnectCallback callback) {
+        final int generation;
+        synchronized (lock) {
+            if (connected && payment != null && connection != null
+                    && connection.getState() == ConnectionState.Connected.INSTANCE) {
+                runOnUi(() -> callback.onConnect(true));
+                return;
+            }
+            waitingForConnect.add(callback);
+            if (connecting) return;
+            connecting = true;
+            connected = false;
+            generation = ++connectGeneration;
+        }
+        Runnable timeout = () -> completeConnect(generation, false, "connect timed out");
+        mainHandler.postDelayed(timeout, CONNECT_TIMEOUT_MS);
+        try {
+            Context context = getContext();
+            if (context == null) {
+                mainHandler.removeCallbacks(timeout);
+                completeConnect(generation, false, "no context");
+                return;
+            }
+            Payment newPayment = new Payment(
+                    context,
+                    new PaymentConfiguration(
+                            new SecurityCheck.Enable(BAZAAR_RSA_PUBLIC_KEY.trim())));
+            Connection newConnection = newPayment.connect(cb -> {
+                cb.connectionSucceed(() -> {
+                    mainHandler.removeCallbacks(timeout);
+                    completeConnect(generation, true, "connected");
+                    return Unit.INSTANCE;
+                });
+                cb.connectionFailed(throwable -> {
+                    mainHandler.removeCallbacks(timeout);
+                    completeConnect(generation, false,
+                            throwable == null ? "connect failed" : String.valueOf(throwable));
+                    return Unit.INSTANCE;
+                });
+                cb.disconnected(() -> {
+                    synchronized (lock) {
+                        connected = false;
+                    }
+                    return Unit.INSTANCE;
+                });
+                return Unit.INSTANCE;
+            });
+            synchronized (lock) {
+                payment = newPayment;
+                connection = newConnection;
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "billing connect threw", t);
+            mainHandler.removeCallbacks(timeout);
+            completeConnect(generation, false, "connect threw");
+        }
+    }
+
+    private void completeConnect(int generation, boolean ok, String message) {
+        List<ConnectCallback> waiting;
+        Connection deadConnection = null;
+        synchronized (lock) {
+            if (generation != connectGeneration || !connecting) return; // stale
+            connecting = false;
+            connected = ok;
+            if (!ok) {
+                deadConnection = connection;
+                connection = null;
+                payment = null;
+            }
+            waiting = new ArrayList<>(waitingForConnect);
+            waitingForConnect.clear();
+        }
+        if (!ok) {
+            Log.e(TAG, "billing connect failed: " + message);
+            if (deadConnection != null) {
+                try {
+                    deadConnection.disconnect();
+                } catch (Throwable ignored) {
+                    // Disconnecting a half-open connection must not crash us.
+                }
+            }
+        }
+        for (ConnectCallback callback : waiting) {
+            runOnUi(() -> {
+                try {
+                    callback.onConnect(ok);
+                } catch (Throwable t) {
+                    Log.e(TAG, "connect waiter failed", t);
+                }
+            });
+        }
+    }
+
+    private void armPurchaseTimeout() {
+        disarmPurchaseTimeout();
+        Runnable timeout = () -> {
+            Log.e(TAG, "purchase timed out");
+            // A payment completed after this is recovered by restore()
+            // on the next launch; freeing the slot beats hanging forever.
+            finishPendingPurchase("error");
+        };
+        synchronized (lock) {
+            purchaseTimeout = timeout;
+        }
+        mainHandler.postDelayed(timeout, PURCHASE_TIMEOUT_MS);
+    }
+
+    private void disarmPurchaseTimeout() {
+        Runnable timeout;
+        synchronized (lock) {
+            timeout = purchaseTimeout;
+            purchaseTimeout = null;
+        }
+        if (timeout != null) mainHandler.removeCallbacks(timeout);
+    }
+
+    private void finishPendingPurchase(String status) {
+        PluginCall call;
+        boolean holdsOperation;
+        synchronized (lock) {
+            call = pendingPurchaseCall;
+            pendingPurchaseCall = null;
+            pendingPurchaseSku = null;
+            holdsOperation = purchaseHoldsOperation;
+            purchaseHoldsOperation = false;
+        }
+        disarmPurchaseTimeout();
+        if (call != null) {
+            try {
+                JSObject result = new JSObject();
+                result.put("status", status);
+                call.resolve(result);
+            } catch (Throwable t) {
+                Log.e(TAG, "purchase resolve failed", t);
+                safeReject(call, "purchase failed");
+            }
+        }
+        if (holdsOperation) finishOperation();
+    }
+
+    private static JSArray toJsArray(List<String> values) {
+        JSArray array = new JSArray();
+        for (String value : values) array.put(value);
+        return array;
+    }
+
+    private void runOnUi(Runnable runnable) {
+        try {
+            Activity activity = getActivity();
+            if (activity != null) {
+                activity.runOnUiThread(runnable);
+            } else {
+                mainHandler.post(runnable);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "runOnUi failed", t);
+            mainHandler.post(runnable);
+        }
+    }
+
+    private void safeReject(PluginCall call, String message) {
+        try {
+            call.reject(message);
+        } catch (Throwable t) {
+            Log.e(TAG, "reject failed", t);
+        }
+    }
+}
