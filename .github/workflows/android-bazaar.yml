@@ -1,0 +1,198 @@
+name: Build Android APK (Cafe Bazaar)
+
+# Cafe Bazaar build of رختکن فوتبالیستا: same game, same package
+# (com.rakhtkan.game), same signing key and same six products as the Myket
+# build, but with the Cafe Bazaar Poolakey billing plugin
+# (android/RakhtkanBazaarBillingPlugin.java) instead of the Myket one.
+# The Myket workflow (android.yml) is separate and untouched; this workflow
+# runs only when dispatched by hand, never on push.
+#
+# RSA public key: Bazaar shows the app's RSA public key in the developer
+# panel only after the app exists there. Run this first with
+# rsa_public_key left empty to get the signed APK that creates the app in
+# the panel; that build refuses every purchase as 'unavailable' before any
+# payment sheet opens, so it must not be published for selling. Then create
+# the six products in the panel, copy the RSA public key from the panel's
+# in-app billing tab, and re-run with rsa_public_key set (and a higher
+# version_code) for the publishable build. The RSA public key is public by
+# design — it ships inside the APK for purchase signature verification —
+# so passing it as a workflow input is fine; it is not a secret.
+#
+# Signing: the SAME release key as the Myket build, from the
+# KEYSTORE_BASE64 secret or the Actions cache. This workflow never makes a
+# new key: if neither source has the key it fails, because a different
+# signature could never update the published app. The key is never
+# committed, never printed and not uploaded as an artifact here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rsa_public_key:
+        description: "Cafe Bazaar RSA public key from the panel (leave empty for the pre-panel build)"
+        required: false
+        default: ""
+        type: string
+      version_name:
+        description: "versionName for the Bazaar build"
+        required: false
+        default: "0.2.6"
+        type: string
+      version_code:
+        description: "versionCode for the Bazaar build (must be higher than any uploaded build)"
+        required: false
+        default: "9"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  APP_VERSION_NAME: ${{ inputs.version_name }}
+  APP_VERSION_CODE: ${{ inputs.version_code }}
+  KEYSTORE_FILE: rakhtkan-release.jks
+
+jobs:
+  apk-bazaar:
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'rakhtkan' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Run the payment-seam tests
+        run: npm test
+
+      - name: Collect the web files
+        run: |
+          mkdir -p "$RUNNER_TEMP/app/www"
+          cp index.html "$RUNNER_TEMP/app/www/"
+          cp -r src styles vendor "$RUNNER_TEMP/app/www/"
+          if [ -d assets ]; then cp -r assets "$RUNNER_TEMP/app/www/"; fi
+
+      - name: Create the Android project
+        working-directory: ${{ runner.temp }}/app
+        run: |
+          npm init -y
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npx cap init "رختکن فوتبالیستا" com.rakhtkan.game --web-dir www
+          npx cap add android
+          npx cap sync android
+
+      # The Poolakey plugin lives in android/ in this repo; it is wired into
+      # the throw-away project here (plugin class, MainActivity
+      # registration, JitPack repo, Poolakey dependency, ProGuard rules,
+      # RSA public key injection).
+      - name: Install the Cafe Bazaar Poolakey plugin
+        env:
+          BAZAAR_RSA_PUBLIC_KEY: ${{ inputs.rsa_public_key }}
+        run: |
+          python3 "$GITHUB_WORKSPACE/.github/scripts/patch-bazaar-billing.py" \
+            "$RUNNER_TEMP/app/android" \
+            "$GITHUB_WORKSPACE/android/RakhtkanBazaarBillingPlugin.java"
+
+      # Launcher icon: same high-quality icon as the Myket build.
+      - name: Install the launcher icon
+        run: |
+          pip install --quiet pillow
+          RES="$RUNNER_TEMP/app/android/app/src/main/res" python3 - <<'PYEOF'
+          import os
+          from PIL import Image
+          src = Image.open(os.path.join(os.environ['GITHUB_WORKSPACE'], 'assets/icon-512.png')).convert('RGB')
+          res = os.environ['RES']
+          for density, icon, fg in [('mdpi',48,108),('hdpi',72,162),('xhdpi',96,216),('xxhdpi',144,324),('xxxhdpi',192,432)]:
+              d = os.path.join(res, 'mipmap-' + density)
+              os.makedirs(d, exist_ok=True)
+              src.resize((icon, icon), Image.LANCZOS).save(os.path.join(d, 'ic_launcher.png'))
+              src.resize((icon, icon), Image.LANCZOS).save(os.path.join(d, 'ic_launcher_round.png'))
+              src.resize((fg, fg), Image.LANCZOS).save(os.path.join(d, 'ic_launcher_foreground.png'))
+          print('launcher icons installed')
+          PYEOF
+          ls -l "$RUNNER_TEMP/app/android/app/src/main/res/mipmap-xxxhdpi/"
+
+      - name: Bring back the signing key made by an earlier run
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/app/android/app/rakhtkan-release.jks
+          key: rakhtkan-keystore-v1
+
+      - name: Settle the signing key (same key as Myket, never a new one)
+        id: keystore
+        working-directory: ${{ runner.temp }}/app/android/app
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::No KEYSTORE_PASSWORD secret; refusing to build an unsigned Bazaar APK."
+            exit 1
+          fi
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            echo "source=secret" >> "$GITHUB_OUTPUT"
+          elif [ -f "$KEYSTORE_FILE" ]; then
+            echo "source=restored" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Signing key not found in secret or cache; refusing to make a new key (it would not match the Myket signature)."
+            exit 1
+          fi
+          ls -l "$KEYSTORE_FILE"
+
+      - name: Set the version and the release signing
+        env:
+          HAS_KEYSTORE: "true"
+        run: |
+          python3 "$GITHUB_WORKSPACE/.github/scripts/patch-gradle.py" \
+            "$RUNNER_TEMP/app/android/app/build.gradle"
+
+      - name: Build the Bazaar APK
+        working-directory: ${{ runner.temp }}/app/android
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Collect and verify what Bazaar needs
+        env:
+          RSA_SET: ${{ inputs.rsa_public_key != '' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          APK="$RUNNER_TEMP/out/Rakhtkan-bazaar-$APP_VERSION_NAME.apk"
+          cp "$RUNNER_TEMP/app/android/app/build/outputs/apk/release/app-release.apk" "$APK"
+          ls -l "$RUNNER_TEMP/out"
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)"
+          {
+            echo "file: Rakhtkan-bazaar-$APP_VERSION_NAME.apk"
+            echo "rsa_public_key_configured: $RSA_SET"
+            "$BUILD_TOOLS/aapt2" dump badging "$APK" | head -5
+            "$BUILD_TOOLS/aapt2" dump permissions "$APK"
+            "$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
+          } | tee "$RUNNER_TEMP/out/Rakhtkan-bazaar-$APP_VERSION_NAME-verify.txt"
+          # Package and version must be exactly the Bazaar ones.
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" | grep -q "package: name='com.rakhtkan.game' versionCode='$APP_VERSION_CODE' versionName='$APP_VERSION_NAME'"
+          # Poolakey permission must be merged from the SDK manifest.
+          "$BUILD_TOOLS/aapt2" dump permissions "$APK" | grep -q "com.farsitel.bazaar.permission.PAY_THROUGH_BAZAAR"
+          # Poolakey and the six SKUs must be inside the dex; the Myket
+          # billing SDK must NOT be in the Bazaar build.
+          mkdir -p "$RUNNER_TEMP/dex" && cd "$RUNNER_TEMP/dex" && unzip -o -q "$APK" 'classes*.dex'
+          cat classes*.dex | strings > dex-strings.txt
+          grep -q "ir/cafebazaar/poolakey" dex-strings.txt
+          for sku in pro coins-500 coins-1500 coins-4000 pack-striker pack-party; do
+            grep -qx "$sku" dex-strings.txt || grep -q "$sku" dex-strings.txt
+          done
+          if grep -q "ir/myket/billingclient" dex-strings.txt; then
+            echo "::error::Myket billing SDK found inside the Bazaar build"
+            exit 1
+          fi
+          echo "Bazaar APK verification passed"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rakhtkan-bazaar-android
+          path: ${{ runner.temp }}/out/*
