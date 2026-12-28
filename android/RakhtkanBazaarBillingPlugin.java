@@ -19,6 +19,13 @@
 //   - Coins (consumables) are consumed BEFORE 'ok' is reported, so the game
 //     only grants coins Bazaar has already consumed; a crash between payment
 //     and grant is recovered by restore().
+//   - A consume Bazaar confirms only after its restore/purchase was already
+//     answered (consume deadline, purchase timeout, SDK crash guard) is
+//     persisted in SharedPreferences before anything reports it, and the
+//     next restore drains it as `recovered`, clearing the persisted entry
+//     only after that restore actually resolved to JS. Closing the game
+//     in between therefore neither loses the paid coins nor grants them
+//     twice.
 //   - Pro and the packs (non-consumables) are never consumed: consuming one
 //     would delete the player's ownership in Bazaar.
 //   - NOTHING in here may crash the game: every entry point and every SDK
@@ -51,6 +58,7 @@ package __PACKAGE__;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ResolveInfo;
 import android.os.Handler;
 import android.os.Looper;
@@ -110,6 +118,12 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     private static final List<String> CONSUMABLES = Arrays.asList(
             "coins-500", "coins-1500", "coins-4000");
 
+    // Persisted lateRecovered (see the field below): coin SKUs Bazaar
+    // already consumed but JS has not been told about yet. Stored as a
+    // comma-joined list; SKUs never contain commas.
+    private static final String PREFS_NAME = "rakhtkan_bazaar_billing";
+    private static final String PREF_LATE_RECOVERED = "late_recovered";
+
     private static final long CONNECT_TIMEOUT_MS = 20_000;
     private static final long PURCHASE_TIMEOUT_MS = 300_000;
     private static final long RESTORE_TIMEOUT_MS = 60_000;
@@ -165,13 +179,21 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     // answered or its consume chain claimed the answer.
     private Runnable pendingRestoreAbort;
 
-    // Coin SKUs a restore consume confirmed only AFTER that restore's
-    // consume deadline had already resolved it with the recovered list
-    // up to that moment. The slot stays held until that in-flight
-    // consume settles, and its success lands here instead of being
-    // lost: the next restore that resolves reports (and drains) these
-    // as recovered. Guarded by lock.
+    // Coin SKUs Bazaar has confirmed consumed but JS has not been told
+    // about yet: every restore-chain consume success lands here (and is
+    // persisted) before any restore reports it, and so does a purchase
+    // consume that succeeds only after that purchase was already
+    // answered 'error' (5-minute timeout or the SDK crash guard). The
+    // next restore that resolves reports these as recovered and drains
+    // them only after the resolve actually reached JS, so closing the
+    // game between consume and report neither loses the paid coins nor
+    // grants them twice. JS calls restore once at startup, so an entry
+    // added after that restore answered waits for the next launch.
+    // Mirrored to SharedPreferences on every change (commit, not apply:
+    // the entry must survive the process dying right after). Guarded
+    // by lock.
     private final List<String> lateRecovered = new ArrayList<>();
+    private boolean lateRecoveredLoaded = false;
 
     private interface ConnectCallback {
         void onConnect(boolean ok);
@@ -390,7 +412,17 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 // the game grant them (see the header note).
                 consume(info.getPurchaseToken(), consumed -> {
                     if (consumed) {
-                        finishPendingPurchase("ok", operationId);
+                        // If this purchase was already answered 'error'
+                        // while the consume was in flight (5-minute
+                        // timeout, SDK crash guard) or the 'ok' resolve
+                        // itself failed, JS will never grant these coins
+                        // from the purchase answer: persist them as
+                        // lateRecovered so the next restore reports them
+                        // exactly once instead of the paid coins being
+                        // lost when the game closes.
+                        if (!finishPendingPurchase("ok", operationId)) {
+                            addLateRecovered(sku);
+                        }
                     } else {
                         Log.e(TAG, "consume failed after purchase; restore will recover");
                         finishPendingPurchase("error", operationId);
@@ -423,13 +455,29 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             }
             // Same gate as purchase: with no reachable Bazaar billing
             // Poolakey must not even connect. Nothing can be owned
-            // without the Bazaar app, so an empty restore is the
-            // honest answer.
+            // without the Bazaar app, but coins already consumed and
+            // persisted as lateRecovered are still owed to the player,
+            // so drain those even here instead of stranding them until
+            // Bazaar comes back.
             if (!isBazaarBillingReachable()) {
-                JSObject result = new JSObject();
-                result.put("owned", new JSArray());
-                result.put("recovered", new JSArray());
-                call.resolve(result);
+                List<String> drained;
+                synchronized (lock) {
+                    ensureLateRecoveredLoadedLocked();
+                    drained = new ArrayList<>(lateRecovered);
+                }
+                try {
+                    JSObject result = new JSObject();
+                    result.put("owned", new JSArray());
+                    result.put("recovered", toJsArray(drained));
+                    call.resolve(result);
+                } catch (Throwable t) {
+                    // Not delivered: keep the persisted entries for the
+                    // next restore instead of eating them unreported.
+                    Log.e(TAG, "restore resolve failed", t);
+                    safeReject(call, "restore failed");
+                    return;
+                }
+                removeDeliveredLateRecovered(drained);
                 return;
             }
             final long operationId;
@@ -569,12 +617,11 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         // restore sees them and reports them. Claim `consuming`
         // atomically with that check, so the timeout/abort cannot
         // answer in between and strand a half-consumed chain either.
-        // Chain state, all guarded by lock: `recovered` grows only in
-        // a consume callback, `inFlight` says a consume is inside the
-        // SDK right now, and `deadlinePassed` stops the chain after
-        // that consume settles (the rest stay owned in Bazaar for the
-        // next restore).
-        List<String> recovered = new ArrayList<>();
+        // Chain state, all guarded by lock: each consume success is
+        // persisted into lateRecovered before it is reported,
+        // `inFlight` says a consume is inside the SDK right now, and
+        // `deadlinePassed` stops the chain after that consume settles
+        // (the rest stay owned in Bazaar for the next restore).
         boolean[] inFlight = {false};
         boolean[] deadlinePassed = {false};
         boolean[] slotReleased = {false};
@@ -587,18 +634,20 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         };
         Runnable[] consumeDeadlineRef = new Runnable[1];
         // Answer exactly once, always by resolving: coins already
-        // consumed are in `recovered` (plus any lateRecovered an
-        // earlier restore left behind), and rejecting here would eat
-        // them unreported. Whoever answers, the slot is released by
-        // the caller only when no consume is in flight.
+        // consumed are persisted in lateRecovered (this chain's plus
+        // any an earlier restore/purchase left behind), and rejecting
+        // here would eat them unreported. The persisted entries are
+        // drained only after the resolve actually reaches JS; if it
+        // throws they stay persisted for the next restore. Whoever
+        // answers, the slot is released by the caller only when no
+        // consume is in flight.
         Runnable answerWithRecovered = () -> {
             List<String> recoveredSnapshot;
             synchronized (lock) {
                 if (answered[0]) return;
                 answered[0] = true;
+                ensureLateRecoveredLoadedLocked();
                 recoveredSnapshot = new ArrayList<>(lateRecovered);
-                lateRecovered.clear();
-                recoveredSnapshot.addAll(recovered);
             }
             mainHandler.removeCallbacks(timeout);
             if (consumeDeadlineRef[0] != null) {
@@ -612,7 +661,12 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             } catch (Throwable t) {
                 Log.e(TAG, "restore resolve failed", t);
                 safeReject(call, "restore failed");
+                return;
             }
+            // Delivered: drain exactly the snapshot. An entry a late
+            // consume persisted after the snapshot was taken is not
+            // in it and stays for the next restore.
+            removeDeliveredLateRecovered(recoveredSnapshot);
         };
         Runnable consumeDeadline = () -> {
             boolean consumeInFlight;
@@ -643,8 +697,8 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             mainHandler.removeCallbacks(timeout);
             mainHandler.postDelayed(consumeDeadline, RESTORE_TIMEOUT_MS);
         }
-        consumeSequentially(toConsume, 0, recovered, answered,
-                deadlinePassed, inFlight, chainRecovered -> {
+        consumeSequentially(toConsume, 0, answered,
+                deadlinePassed, inFlight, () -> {
                     // Chain finished, or stopped after the deadline's
                     // in-flight consume settled: answer if the deadline
                     // has not already, and only now free the slot.
@@ -700,14 +754,10 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         }
     }
 
-    private interface RecoveredDone {
-        void onDone(List<String> recovered);
-    }
-
     private void consumeSequentially(List<PurchaseInfo> queue, int index,
-                                     List<String> recovered, boolean[] answered,
+                                     boolean[] answered,
                                      boolean[] deadlinePassed, boolean[] inFlight,
-                                     RecoveredDone done) {
+                                     Runnable done) {
         PurchaseInfo info;
         synchronized (lock) {
             // Stop when the queue is done, the deadline passed, or
@@ -723,32 +773,117 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             }
         }
         if (info == null) {
-            done.onDone(recovered);
+            done.run();
             return;
         }
         consume(info.getPurchaseToken(), consumed -> {
             synchronized (lock) {
                 inFlight[0] = false;
-                // Only a coin purchase Bazaar confirmed consumed is
-                // recovered; a failed consume stays owned in Bazaar
-                // and a later restore retries it, so coins are never
-                // granted twice or lost. If the deadline already
-                // resolved this restore while this consume was in
-                // flight, the success goes to lateRecovered: the
-                // next resolving restore reports it, and the slot
-                // (held until now) is freed by the chain stopping
-                // below, never while this consume was in the SDK.
-                if (consumed) {
-                    if (answered[0]) {
-                        lateRecovered.add(info.getProductId());
-                    } else {
-                        recovered.add(info.getProductId());
-                    }
-                }
             }
-            consumeSequentially(queue, index + 1, recovered, answered,
+            // Only a coin purchase Bazaar confirmed consumed is
+            // recovered; a failed consume stays owned in Bazaar and
+            // a later restore retries it, so coins are never granted
+            // twice or lost. The success is persisted into
+            // lateRecovered before any restore reports it: if this
+            // restore already answered at its deadline, or the game
+            // closes before it answers, the next launch's restore
+            // drains it instead of the paid coins vanishing. The
+            // slot (held until now) is freed by the chain stopping
+            // below, never while this consume was in the SDK.
+            if (consumed) addLateRecovered(info.getProductId());
+            consumeSequentially(queue, index + 1, answered,
                     deadlinePassed, inFlight, done);
         });
+    }
+
+    // ------------------------------------------------- lateRecovered store
+    //
+    // The in-memory list mirrors SharedPreferences; every change is
+    // committed synchronously so an entry survives the process dying
+    // right after a consume succeeds, and a drain survives it dying
+    // right after JS was told. Nothing here may throw into a billing
+    // callback: a persistence failure is logged and the in-memory
+    // list still carries the entry for this session.
+
+    /// Loads the persisted entries once per process. Entries added
+    /// before a Context was available were never persisted, so they
+    /// are kept after the stored ones instead of being overwritten.
+    /// Caller must hold lock.
+    private void ensureLateRecoveredLoadedLocked() {
+        if (lateRecoveredLoaded) return;
+        try {
+            Context context = getContext();
+            if (context == null) return;
+            String stored = context
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(PREF_LATE_RECOVERED, "");
+            List<String> merged = new ArrayList<>();
+            if (stored != null && !stored.isEmpty()) {
+                for (String sku : stored.split(",")) {
+                    if (CONSUMABLES.contains(sku)) merged.add(sku);
+                }
+            }
+            merged.addAll(lateRecovered);
+            lateRecovered.clear();
+            lateRecovered.addAll(merged);
+            lateRecoveredLoaded = true;
+        } catch (Throwable t) {
+            Log.e(TAG, "lateRecovered load failed", t);
+        }
+    }
+
+    /// Writes the whole list through. Caller must hold lock. Before
+    /// the first successful load nothing is written, so stored
+    /// entries from a previous launch can never be clobbered by a
+    /// list that has not seen them yet.
+    private void persistLateRecoveredLocked() {
+        if (!lateRecoveredLoaded) return;
+        try {
+            Context context = getContext();
+            if (context == null) return;
+            SharedPreferences.Editor editor = context
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit();
+            if (lateRecovered.isEmpty()) {
+                editor.remove(PREF_LATE_RECOVERED);
+            } else {
+                StringBuilder joined = new StringBuilder();
+                for (String sku : lateRecovered) {
+                    if (joined.length() > 0) joined.append(',');
+                    joined.append(sku);
+                }
+                editor.putString(PREF_LATE_RECOVERED, joined.toString());
+            }
+            if (!editor.commit()) {
+                Log.e(TAG, "lateRecovered persist failed");
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "lateRecovered persist failed", t);
+        }
+    }
+
+    /// Records coins Bazaar confirmed consumed but JS has not been
+    /// told about yet, durably, before any restore reports them.
+    private void addLateRecovered(String sku) {
+        if (sku == null || !CONSUMABLES.contains(sku)) return;
+        synchronized (lock) {
+            ensureLateRecoveredLoadedLocked();
+            lateRecovered.add(sku);
+            persistLateRecoveredLocked();
+        }
+    }
+
+    /// Drains exactly the entries a restore just delivered to JS
+    /// (one occurrence each: two identical coin packs are two
+    /// entries). Entries persisted after that restore's snapshot are
+    /// untouched and wait for the next restore.
+    private void removeDeliveredLateRecovered(List<String> delivered) {
+        if (delivered == null || delivered.isEmpty()) return;
+        synchronized (lock) {
+            ensureLateRecoveredLoadedLocked();
+            for (String sku : delivered) lateRecovered.remove(sku);
+            persistLateRecoveredLocked();
+        }
     }
 
     private boolean isPackageUsable(String packageName) {
@@ -1118,13 +1253,18 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     /// one actually running; a purchase answered before its operation
     /// started is dropped from the queue instead, so its sheet never
     /// opens after the answer and the running operation keeps its
-    /// slot.
-    private void finishPendingPurchase(String status, long expectedOperationId) {
+    /// slot. Returns true only when this call claimed the purchase
+    /// AND the answer actually resolved to JS; false when the
+    /// purchase was already answered by someone else (timeout, crash
+    /// guard) or the resolve itself failed, so a caller holding
+    /// already-consumed coins knows JS was never told and must
+    /// persist them for the next restore instead.
+    private boolean finishPendingPurchase(String status, long expectedOperationId) {
         PluginCall call;
         long releaseOperationId = 0;
         synchronized (lock) {
-            if (pendingPurchaseCall == null) return;
-            if (pendingPurchaseOperationId != expectedOperationId) return;
+            if (pendingPurchaseCall == null) return false;
+            if (pendingPurchaseOperationId != expectedOperationId) return false;
             call = pendingPurchaseCall;
             long operationId = pendingPurchaseOperationId;
             pendingPurchaseCall = null;
@@ -1142,15 +1282,18 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             }
         }
         disarmPurchaseTimeout();
+        boolean delivered = false;
         try {
             JSObject result = new JSObject();
             result.put("status", status);
             call.resolve(result);
+            delivered = true;
         } catch (Throwable t) {
             Log.e(TAG, "purchase resolve failed", t);
             safeReject(call, "purchase failed");
         }
         if (releaseOperationId != 0) finishOperation(releaseOperationId);
+        return delivered;
     }
 
     private static JSArray toJsArray(List<String> values) {
