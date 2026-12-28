@@ -71,7 +71,7 @@ test('ok purchase grants coins; cancel and error grant nothing', async () => {
   await loadBridge('ok', fakePlugin({ purchaseStatus: 'ok' }));
   assert.equal(payments.paymentMode(), 'android');
   const buy = async (id) => {
-    const status = await purchase(id);
+    const { status } = await purchase(id);
     if (status === 'ok') grantProduct(id);
     return status;
   };
@@ -111,7 +111,7 @@ test('unknown product never reaches the native plugin', async () => {
   let called = false;
   plugin.purchase = async () => { called = true; return { status: 'ok' }; };
   await loadBridge('unknown', plugin);
-  assert.equal(await payments.purchase('not-a-product'), 'error');
+  assert.equal((await payments.purchase('not-a-product')).status, 'error');
   assert.equal(called, false);
   assert.equal(state.coins, 0);
 });
