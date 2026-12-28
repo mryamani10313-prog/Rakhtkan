@@ -53,7 +53,7 @@ test('all 6 products: success grants exactly the product, once', async () => {
   assert.equal(payments.paymentMode(), 'android'); // buy buttons enabled
   for (const id of IDS) {
     reset(state);
-    const status = await payments.purchase(id);
+    const { status } = await payments.purchase(id);
     assert.equal(status, 'ok', id);
     assert.equal(payments.grantProduct(id), true, id);
     assert.ok(EXPECT[id](state), `${id} granted`);
@@ -76,7 +76,7 @@ test('all 6 products: cancel, error and network throw grant nothing', async () =
     await loadBridge(plugin(mode));
     for (const id of IDS) {
       reset(state);
-      const status = await payments.purchase(id);
+      const { status } = await payments.purchase(id);
       assert.equal(status, mode === 'cancel' ? 'cancel' : 'error', `${id}/${mode}`);
       if (status === 'ok') payments.grantProduct(id);
       assert.equal(state.coins, 0); assert.equal(state.pro, false);
@@ -107,7 +107,7 @@ test('no billing bridge: buttons disabled state (paymentMode unavailable)', asyn
   const payments = await import('../src/payments.js');
   delete globalThis.window.RakhtkanBilling;
   assert.equal(payments.paymentMode(), 'unavailable');
-  assert.equal(await payments.purchase('coins-500'), 'unavailable');
+  assert.equal((await payments.purchase('coins-500')).status, 'unavailable');
 });
 
 test('myket not installed (unavailable): grants nothing, no crash', async () => {
@@ -117,7 +117,7 @@ test('myket not installed (unavailable): grants nothing, no crash', async () => 
   reset(state);
   await loadBridge(plugin('unavailable'));
   for (const id of IDS) {
-    const status = await payments.purchase(id);
+    const { status } = await payments.purchase(id);
     assert.equal(status, 'unavailable', id);
     if (status === 'ok') payments.grantProduct(id);
   }
@@ -132,7 +132,7 @@ test('myket installed but service broken (unavailable-service): distinct status,
   reset(state);
   await loadBridge(plugin('unavailable-service'));
   for (const id of IDS) {
-    const status = await payments.purchase(id);
+    const { status } = await payments.purchase(id);
     assert.equal(status, 'unavailable-service', id);
     if (status === 'ok') payments.grantProduct(id);
   }
@@ -147,7 +147,7 @@ test('store sheet grants an ok purchase before the disconnected-sheet check', as
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('../src/storePanel.js', import.meta.url), 'utf8');
   const pay = src.slice(src.indexOf('const pay = async'));
-  const grantAt = pay.indexOf('grantProduct(id)');
+  const grantAt = pay.indexOf('grantProduct(id, entryId)');
   const connectedAt = pay.indexOf('if (!tray.root.isConnected) return;');
   assert.ok(grantAt !== -1 && connectedAt !== -1 && grantAt < connectedAt,
     'grantProduct must run before the isConnected return in pay()');
@@ -162,7 +162,7 @@ test('restore rejecting (setup failure) never breaks purchase flow', async () =>
   broken.restore = async () => { throw new Error('billing setup failed'); };
   await loadBridge(broken);
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(await payments.purchase('coins-500'), 'ok');
+  assert.equal((await payments.purchase('coins-500')).status, 'ok');
   assert.equal(payments.grantProduct('coins-500'), true);
   assert.equal(state.coins, 500);
 });
