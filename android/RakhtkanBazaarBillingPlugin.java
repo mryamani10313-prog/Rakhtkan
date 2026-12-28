@@ -78,6 +78,7 @@ import ir.cafebazaar.poolakey.request.PurchaseRequest;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Queue;
 
@@ -125,16 +126,38 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
 
     // One SDK operation at a time (restore query/consume chain or one
     // purchase). Extra work waits in this queue instead of colliding
-    // inside the SDK.
+    // inside the SDK. Every operation carries a generation id from
+    // enqueue to release, and the slot is freed only by the operation
+    // that actually holds it, exactly once: a queued operation can
+    // never be finished in place of the one running ahead of it, and
+    // no finish path can free the slot (or start the next operation)
+    // twice.
     private boolean operationBusy = false;
-    private final Queue<Runnable> operationQueue = new ArrayDeque<>();
+    private long nextOperationId = 0;
+    private long runningOperationId = 0;
+    private final Queue<QueuedOperation> operationQueue = new ArrayDeque<>();
+
+    private static final class QueuedOperation {
+        final long id;
+        final Runnable body;
+
+        QueuedOperation(long id, Runnable body) {
+            this.id = id;
+            this.body = body;
+        }
+    }
 
     // One purchase at a time: the Bazaar sheet already blocks double taps,
     // and the JS seam holds a single callback per purchase.
     private PluginCall pendingPurchaseCall;
     private String pendingPurchaseSku;
     private Runnable purchaseTimeout;
-    private boolean purchaseHoldsOperation = false;
+    // Generation id of this purchase's operation, 0 until it is
+    // enqueued. It says WHICH operation the purchase is, not that it
+    // holds the slot: while queued behind a restore its id differs
+    // from runningOperationId, and only equality means it has
+    // actually started.
+    private long pendingPurchaseOperationId = 0;
 
     // Abort hook for the restore currently holding the operation slot, so
     // a Poolakey background crash frees the slot at once instead of
@@ -174,6 +197,8 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     /// the game.
     @PluginMethod
     public void purchase(PluginCall call) {
+        boolean accepted = false;
+        long operationId = 0;
         try {
             String sku = call.getString("productId");
             if (sku == null || !SKUS.contains(sku)) {
@@ -187,6 +212,8 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 }
                 pendingPurchaseCall = call;
                 pendingPurchaseSku = sku;
+                pendingPurchaseOperationId = 0;
+                accepted = true;
             }
             call.setKeepAlive(true);
             installSdkThreadGuard();
@@ -194,27 +221,32 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             // sheet opens, so nobody is charged for an unverifiable purchase.
             if (!rsaConfigured()) {
                 Log.e(TAG, "purchase refused: Bazaar RSA public key not configured");
-                finishPendingPurchase("unavailable");
+                finishPendingPurchase("unavailable", 0);
                 return;
             }
             // Bazaar app missing/disabled, or its billing service does not
             // resolve: never enter Poolakey in that state. Refuse
             // politely; JS shows a Persian message.
             if (!isBazaarBillingReachable()) {
-                finishPendingPurchase("unavailable");
+                finishPendingPurchase("unavailable", 0);
                 return;
             }
             synchronized (lock) {
-                purchaseHoldsOperation = true;
+                operationId = ++nextOperationId;
+                pendingPurchaseOperationId = operationId;
             }
-            enqueueOperation(() -> startPurchase(sku));
+            final long purchaseOperationId = operationId;
+            enqueueOperation(purchaseOperationId,
+                    () -> startPurchase(sku, purchaseOperationId));
         } catch (Throwable t) {
             Log.e(TAG, "purchase failed", t);
-            finishPendingPurchase("error");
+            // Only ever answer THIS call's purchase, never another
+            // purchase that happens to be pending.
+            if (accepted) finishPendingPurchase("error", operationId);
         }
     }
 
-    private void startPurchase(String sku) {
+    private void startPurchase(String sku, long operationId) {
         ensureConnected(ok -> {
             try {
                 Activity activity = getActivity();
@@ -225,19 +257,19 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 if (!ok || currentPayment == null || activity == null
                         || activity.isFinishing() || activity.isDestroyed()
                         || !(activity instanceof ComponentActivity)) {
-                    finishPendingPurchase("error");
+                    finishPendingPurchase("error", operationId);
                     return;
                 }
                 ActivityResultRegistry registry =
                         ((ComponentActivity) activity).getActivityResultRegistry();
-                armPurchaseTimeout();
+                armPurchaseTimeout(operationId);
                 runOnUi(() -> {
                     try {
                         // Re-check at the last moment (Bazaar may have
                         // been removed/disabled while queued/connecting):
                         // never hand Poolakey a purchase it cannot serve.
                         if (!isBazaarBillingReachable()) {
-                            finishPendingPurchase("unavailable");
+                            finishPendingPurchase("unavailable", operationId);
                             return;
                         }
                         currentPayment.purchaseProduct(
@@ -245,57 +277,61 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                                 new PurchaseRequest(sku, DEVELOPER_PAYLOAD, null),
                                 callback -> {
                                     callback.purchaseSucceed(info -> {
-                                        onPurchaseSucceeded(info);
+                                        onPurchaseSucceeded(info, operationId);
                                         return Unit.INSTANCE;
                                     });
                                     callback.purchaseCanceled(() -> {
-                                        finishPendingPurchase("cancel");
+                                        finishPendingPurchase("cancel", operationId);
                                         return Unit.INSTANCE;
                                     });
                                     callback.purchaseFailed(throwable -> {
                                         Log.e(TAG, "purchaseFailed", throwable);
-                                        finishPendingPurchase("error");
+                                        finishPendingPurchase("error", operationId);
                                         return Unit.INSTANCE;
                                     });
                                     callback.failedToBeginFlow(throwable -> {
                                         Log.e(TAG, "failedToBeginFlow", throwable);
-                                        finishPendingPurchase("error");
+                                        finishPendingPurchase("error", operationId);
                                         return Unit.INSTANCE;
                                     });
                                     return Unit.INSTANCE;
                                 });
                     } catch (Throwable t) {
                         Log.e(TAG, "purchaseProduct failed", t);
-                        finishPendingPurchase("error");
+                        finishPendingPurchase("error", operationId);
                     }
                 });
             } catch (Throwable t) {
                 Log.e(TAG, "startPurchase failed", t);
-                finishPendingPurchase("error");
+                finishPendingPurchase("error", operationId);
             }
         });
     }
 
-    private void onPurchaseSucceeded(PurchaseInfo info) {
+    private void onPurchaseSucceeded(PurchaseInfo info, long operationId) {
         try {
             String sku;
             synchronized (lock) {
+                // A success for an already-answered purchase (e.g. it
+                // timed out and a new purchase is pending) must not
+                // answer or consume for the new one.
+                if (pendingPurchaseOperationId != operationId) return;
                 sku = pendingPurchaseSku;
             }
             if (sku == null) return; // already answered (e.g. timed out)
             if (info == null || !sku.equals(info.getProductId())) {
                 Log.e(TAG, "purchase sku mismatch");
-                finishPendingPurchase("error");
+                finishPendingPurchase("error", operationId);
                 return;
             }
             if (!DEVELOPER_PAYLOAD.equals(info.getPayload())) {
                 Log.e(TAG, "developer payload mismatch, ignoring purchase");
-                finishPendingPurchase("error");
+                finishPendingPurchase("error", operationId);
                 return;
             }
             if (info.getPurchaseState() != PurchaseState.PURCHASED) {
                 Log.e(TAG, "purchase not in purchased state: " + info.getPurchaseState());
-                finishPendingPurchase("error");
+                finishPendingPurchase("error", operationId);
                 return;
             }
             if (CONSUMABLES.contains(sku)) {
@@ -303,19 +339,19 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 // the game grant them (see the header note).
                 consume(info.getPurchaseToken(), consumed -> {
                     if (consumed) {
-                        finishPendingPurchase("ok");
+                        finishPendingPurchase("ok", operationId);
                     } else {
                         Log.e(TAG, "consume failed after purchase; restore will recover");
-                        finishPendingPurchase("error");
+                        finishPendingPurchase("error", operationId);
                     }
                 });
             } else {
                 // Pro and packs stay owned in Bazaar; never consume them.
-                finishPendingPurchase("ok");
+                finishPendingPurchase("ok", operationId);
             }
         } catch (Throwable t) {
             Log.e(TAG, "onPurchaseSucceeded failed", t);
-            finishPendingPurchase("error");
+            finishPendingPurchase("error", operationId);
         }
     }
 
@@ -345,14 +381,18 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 call.resolve(result);
                 return;
             }
-            enqueueOperation(() -> startRestore(call));
+            final long operationId;
+            synchronized (lock) {
+                operationId = ++nextOperationId;
+            }
+            enqueueOperation(operationId, () -> startRestore(call, operationId));
         } catch (Throwable t) {
             Log.e(TAG, "restore failed", t);
             safeReject(call, "restore failed");
         }
     }
 
-    private void startRestore(PluginCall call) {
+    private void startRestore(PluginCall call, long operationId) {
         // Answer exactly once, whatever the SDK does, and always free the
         // operation slot so a later purchase is never stuck behind us.
         final boolean[] answered = {false};
@@ -363,7 +403,7 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             }
             Log.e(TAG, "restore timed out");
             safeReject(call, "purchase query timed out");
-            finishOperation();
+            finishOperation(operationId);
         };
         mainHandler.postDelayed(timeout, RESTORE_TIMEOUT_MS);
         synchronized (lock) {
@@ -374,7 +414,7 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 }
                 mainHandler.removeCallbacks(timeout);
                 safeReject(call, "purchase query failed");
-                finishOperation();
+                finishOperation(operationId);
             };
         }
         ensureConnected(ok -> {
@@ -390,13 +430,13 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                     }
                     mainHandler.removeCallbacks(timeout);
                     safeReject(call, "billing connect failed");
-                    finishOperation();
+                    finishOperation(operationId);
                     return;
                 }
                 currentPayment.getPurchasedProducts(callback -> {
                     callback.querySucceed(purchases -> {
                         try {
-                            onRestoreFinished(call, purchases, answered, timeout);
+                            onRestoreFinished(call, purchases, answered, timeout, operationId);
                         } catch (Throwable t) {
                             Log.e(TAG, "onRestoreFinished failed", t);
                             synchronized (lock) {
@@ -405,7 +445,7 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                             }
                             mainHandler.removeCallbacks(timeout);
                             safeReject(call, "purchase query failed");
-                            finishOperation();
+                            finishOperation(operationId);
                         }
                         return Unit.INSTANCE;
                     });
@@ -417,7 +457,7 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                         }
                         mainHandler.removeCallbacks(timeout);
                         safeReject(call, "purchase query failed");
-                        finishOperation();
+                        finishOperation(operationId);
                         return Unit.INSTANCE;
                     });
                     return Unit.INSTANCE;
@@ -430,13 +470,13 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 }
                 mainHandler.removeCallbacks(timeout);
                 safeReject(call, "purchase query failed");
-                finishOperation();
+                finishOperation(operationId);
             }
         });
     }
 
     private void onRestoreFinished(PluginCall call, List<PurchaseInfo> purchases,
-                                   boolean[] answered, Runnable timeout) {
+                                   boolean[] answered, Runnable timeout, long operationId) {
         List<String> owned = new ArrayList<>();
         List<PurchaseInfo> toConsume = new ArrayList<>();
         if (purchases != null) {
@@ -468,7 +508,7 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 Log.e(TAG, "restore resolve failed", t);
                 safeReject(call, "restore failed");
             }
-            finishOperation();
+            finishOperation(operationId);
         });
     }
 
@@ -577,9 +617,11 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     // Poolakey does its service work on its own threads; an uncaught
     // throw there kills the whole process — a force-close no try/catch
     // here can reach. This guard swallows ONLY background-thread
-    // exceptions whose stack runs through Poolakey, answers any pending
-    // purchase 'error' and resets the connection so the next attempt
-    // starts clean. Everything else, including every main-thread
+    // exceptions whose stack runs through Poolakey, answers the
+    // purchase that was actually running 'error' (one merely queued
+    // behind a restore is left to start normally) and resets the
+    // connection so the next attempt starts clean. Everything else,
+    // including every main-thread
     // exception, goes to the previous handler unchanged.
     private static volatile boolean sdkGuardInstalled = false;
     private static volatile RakhtkanBazaarBillingPlugin sdkGuardOwner;
@@ -619,6 +661,20 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     }
 
     private void onSdkBackgroundCrash() {
+        // Snapshot BEFORE anything frees the slot: aborting the restore
+        // below starts the next queued operation at once, so afterwards
+        // a purchase that was merely queued behind that restore would
+        // look like the crashed one and get answered 'error' while its
+        // payment sheet opens. Only a purchase whose operation was
+        // already running when Poolakey died is answered here; a queued
+        // purchase keeps its own answer from its own start.
+        long crashedPurchaseId;
+        synchronized (lock) {
+            crashedPurchaseId = pendingPurchaseCall != null
+                    && pendingPurchaseOperationId != 0
+                    && pendingPurchaseOperationId == runningOperationId
+                    ? pendingPurchaseOperationId : 0;
+        }
         Connection deadConnection;
         List<ConnectCallback> waiting;
         synchronized (lock) {
@@ -661,37 +717,59 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 Log.e(TAG, "restore abort after SDK crash failed", t);
             }
         }
-        finishPendingPurchase("error");
+        if (crashedPurchaseId != 0) {
+            finishPendingPurchase("error", crashedPurchaseId);
+        }
     }
 
-    /// Runs operations one at a time, in arrival order.
-    private void enqueueOperation(Runnable operation) {
+    /// Runs operations one at a time, in arrival order. The caller
+    /// reserves operationId (under lock, from nextOperationId) before
+    /// enqueueing, so the operation's identity is known before it can
+    /// possibly start.
+    private void enqueueOperation(long operationId, Runnable operation) {
+        QueuedOperation queued = new QueuedOperation(operationId, operation);
         synchronized (lock) {
             if (operationBusy) {
-                operationQueue.add(operation);
+                operationQueue.add(queued);
                 return;
             }
             operationBusy = true;
+            runningOperationId = operationId;
         }
-        runOperation(operation);
+        runOperation(queued);
     }
 
-    private void runOperation(Runnable operation) {
+    private void runOperation(QueuedOperation operation) {
         try {
-            operation.run();
+            operation.body.run();
         } catch (Throwable t) {
             Log.e(TAG, "operation failed", t);
-            finishOperation();
+            // If this operation was the pending purchase, answer it
+            // 'error' (which also releases the slot); for any other
+            // operation the id check makes this a no-op and the slot
+            // is freed directly. Either way exactly once.
+            finishPendingPurchase("error", operation.id);
+            finishOperation(operation.id);
         }
     }
 
-    private void finishOperation() {
-        Runnable next;
+    /// Frees the slot for exactly the operation that holds it, exactly
+    /// once. A stale or repeated finish (its id no longer running) is
+    /// a no-op: it must not start the next operation a second time or
+    /// mark the slot free while another operation is running.
+    private void finishOperation(long operationId) {
+        QueuedOperation next;
         synchronized (lock) {
+            if (operationId == 0 || runningOperationId != operationId) return;
             next = operationQueue.poll();
-            if (next == null) operationBusy = false;
+            if (next == null) {
+                runningOperationId = 0;
+                operationBusy = false;
+                return;
+            }
+            runningOperationId = next.id;
         }
-        if (next != null) runOperation(next);
+        runOperation(next);
     }
 
     /// Runs `callback` once connected to Bazaar's billing service, with
@@ -827,13 +905,13 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         }
     }
 
-    private void armPurchaseTimeout() {
+    private void armPurchaseTimeout(long operationId) {
         disarmPurchaseTimeout();
         Runnable timeout = () -> {
             Log.e(TAG, "purchase timed out");
             // A payment completed after this is recovered by restore()
             // on the next launch; freeing the slot beats hanging forever.
-            finishPendingPurchase("error");
+            finishPendingPurchase("error", operationId);
         };
         synchronized (lock) {
             purchaseTimeout = timeout;
@@ -850,28 +928,47 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         if (timeout != null) mainHandler.removeCallbacks(timeout);
     }
 
-    private void finishPendingPurchase(String status) {
+    /// Answers the pending purchase only if it is the operation the
+    /// caller means (expectedOperationId; 0 = not enqueued yet). A
+    /// stale callback for an already-answered purchase is a no-op and
+    /// can neither answer a newer purchase nor free its slot. The
+    /// slot is released only when this purchase's operation is the
+    /// one actually running; a purchase answered before its operation
+    /// started is dropped from the queue instead, so its sheet never
+    /// opens after the answer and the running operation keeps its
+    /// slot.
+    private void finishPendingPurchase(String status, long expectedOperationId) {
         PluginCall call;
-        boolean holdsOperation;
+        long releaseOperationId = 0;
         synchronized (lock) {
+            if (pendingPurchaseCall == null) return;
+            if (pendingPurchaseOperationId != expectedOperationId) return;
             call = pendingPurchaseCall;
+            long operationId = pendingPurchaseOperationId;
             pendingPurchaseCall = null;
             pendingPurchaseSku = null;
-            holdsOperation = purchaseHoldsOperation;
-            purchaseHoldsOperation = false;
-        }
-        disarmPurchaseTimeout();
-        if (call != null) {
-            try {
-                JSObject result = new JSObject();
-                result.put("status", status);
-                call.resolve(result);
-            } catch (Throwable t) {
-                Log.e(TAG, "purchase resolve failed", t);
-                safeReject(call, "purchase failed");
+            pendingPurchaseOperationId = 0;
+            if (operationId != 0) {
+                if (operationId == runningOperationId) {
+                    releaseOperationId = operationId;
+                } else {
+                    Iterator<QueuedOperation> queued = operationQueue.iterator();
+                    while (queued.hasNext()) {
+                        if (queued.next().id == operationId) queued.remove();
+                    }
+                }
             }
         }
-        if (holdsOperation) finishOperation();
+        disarmPurchaseTimeout();
+        try {
+            JSObject result = new JSObject();
+            result.put("status", status);
+            call.resolve(result);
+        } catch (Throwable t) {
+            Log.e(TAG, "purchase resolve failed", t);
+            safeReject(call, "purchase failed");
+        }
+        if (releaseOperationId != 0) finishOperation(releaseOperationId);
     }
 
     private static JSArray toJsArray(List<String> values) {
