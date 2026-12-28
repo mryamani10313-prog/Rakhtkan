@@ -25,6 +25,13 @@
 //     callback catches Throwable and answers 'error'/'unavailable' instead,
 //     operations are serialized (restore and purchase never overlap inside
 //     the SDK), and connect/purchase/restore all have timeouts.
+//   - 0.2.9 (same root-cause fix as the Myket plugin): Poolakey is only
+//     touched when the Bazaar app is usable AND its billing service
+//     actually resolves (isBazaarBillingReachable); otherwise purchase
+//     answers 'unavailable' and restore answers empty, without entering
+//     the SDK. A narrow uncaught-exception guard also keeps Poolakey
+//     background threads from killing the process; main-thread
+//     exceptions are never swallowed.
 //
 // RSA public key: Bazaar shows the app's RSA public key in the developer
 // panel (pishkhan) only after the app exists there, so the first Bazaar
@@ -43,6 +50,8 @@ package __PACKAGE__;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ResolveInfo;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -86,6 +95,11 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
 
     private static final String DEVELOPER_PAYLOAD = "rakhtkan-v1";
     private static final String BAZAAR_PACKAGE = "com.farsitel.bazaar";
+    // Poolakey binds to this service inside the Bazaar app. Connect and
+    // purchase are only allowed when it actually resolves (see
+    // isBazaarBillingReachable).
+    private static final String BAZAAR_BIND_ACTION =
+            "ir.cafebazaar.pardakht.InAppBillingService.BIND";
 
     // Must match the SKUs created in the Cafe Bazaar panel, exactly
     // (case-sensitive). Same six products, same prices as the Myket panel;
@@ -121,6 +135,12 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     private String pendingPurchaseSku;
     private Runnable purchaseTimeout;
     private boolean purchaseHoldsOperation = false;
+
+    // Abort hook for the restore currently holding the operation slot, so
+    // a Poolakey background crash frees the slot at once instead of
+    // leaving it stuck until the restore timeout. No-op once restore
+    // answered.
+    private Runnable pendingRestoreAbort;
 
     private interface ConnectCallback {
         void onConnect(boolean ok);
@@ -169,6 +189,7 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 pendingPurchaseSku = sku;
             }
             call.setKeepAlive(true);
+            installSdkThreadGuard();
             // No RSA key yet (pre-panel build): refuse BEFORE any payment
             // sheet opens, so nobody is charged for an unverifiable purchase.
             if (!rsaConfigured()) {
@@ -176,9 +197,10 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 finishPendingPurchase("unavailable");
                 return;
             }
-            // Bazaar app missing/disabled: Poolakey cannot open its payment
-            // sheet. Refuse politely; JS shows a Persian message.
-            if (!isPackageUsable(BAZAAR_PACKAGE)) {
+            // Bazaar app missing/disabled, or its billing service does not
+            // resolve: never enter Poolakey in that state. Refuse
+            // politely; JS shows a Persian message.
+            if (!isBazaarBillingReachable()) {
                 finishPendingPurchase("unavailable");
                 return;
             }
@@ -211,6 +233,13 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 armPurchaseTimeout();
                 runOnUi(() -> {
                     try {
+                        // Re-check at the last moment (Bazaar may have
+                        // been removed/disabled while queued/connecting):
+                        // never hand Poolakey a purchase it cannot serve.
+                        if (!isBazaarBillingReachable()) {
+                            finishPendingPurchase("unavailable");
+                            return;
+                        }
                         currentPayment.purchaseProduct(
                                 registry,
                                 new PurchaseRequest(sku, DEVELOPER_PAYLOAD, null),
@@ -300,8 +329,20 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     public void restore(PluginCall call) {
         try {
             call.setKeepAlive(true);
+            installSdkThreadGuard();
             if (!rsaConfigured()) {
                 safeReject(call, "Bazaar RSA public key not configured");
+                return;
+            }
+            // Same gate as purchase: with no reachable Bazaar billing
+            // Poolakey must not even connect. Nothing can be owned
+            // without the Bazaar app, so an empty restore is the
+            // honest answer.
+            if (!isBazaarBillingReachable()) {
+                JSObject result = new JSObject();
+                result.put("owned", new JSArray());
+                result.put("recovered", new JSArray());
+                call.resolve(result);
                 return;
             }
             enqueueOperation(() -> startRestore(call));
@@ -325,6 +366,17 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             finishOperation();
         };
         mainHandler.postDelayed(timeout, RESTORE_TIMEOUT_MS);
+        synchronized (lock) {
+            pendingRestoreAbort = () -> {
+                synchronized (lock) {
+                    if (answered[0]) return;
+                    answered[0] = true;
+                }
+                mainHandler.removeCallbacks(timeout);
+                safeReject(call, "purchase query failed");
+                finishOperation();
+            };
+        }
         ensureConnected(ok -> {
             try {
                 Payment currentPayment;
@@ -498,6 +550,120 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         }
     }
 
+    /// True only when Poolakey can actually reach Bazaar billing: the
+    /// Bazaar app is installed/enabled AND its billing service resolves.
+    /// Anything else means connect/purchase would run against a missing
+    /// or broken Bazaar, so callers must not touch the SDK. Package
+    /// visibility for this query comes from the <queries> block in
+    /// Poolakey's own manifest.
+    private boolean isBazaarBillingReachable() {
+        try {
+            if (!isPackageUsable(BAZAAR_PACKAGE)) return false;
+            Context context = getContext();
+            if (context == null) return false;
+            Intent bind = new Intent(BAZAAR_BIND_ACTION);
+            bind.setPackage(BAZAAR_PACKAGE);
+            List<ResolveInfo> services =
+                    context.getPackageManager().queryIntentServices(bind, 0);
+            return services != null && !services.isEmpty();
+        } catch (Throwable t) {
+            Log.e(TAG, "Bazaar reachability check failed", t);
+            return false;
+        }
+    }
+
+    // ------------------------------------------------- SDK thread guard
+    //
+    // Poolakey does its service work on its own threads; an uncaught
+    // throw there kills the whole process — a force-close no try/catch
+    // here can reach. This guard swallows ONLY background-thread
+    // exceptions whose stack runs through Poolakey, answers any pending
+    // purchase 'error' and resets the connection so the next attempt
+    // starts clean. Everything else, including every main-thread
+    // exception, goes to the previous handler unchanged.
+    private static volatile boolean sdkGuardInstalled = false;
+    private static volatile RakhtkanBazaarBillingPlugin sdkGuardOwner;
+
+    private void installSdkThreadGuard() {
+        sdkGuardOwner = this;
+        if (sdkGuardInstalled) return;
+        synchronized (RakhtkanBazaarBillingPlugin.class) {
+            if (sdkGuardInstalled) return;
+            Thread.UncaughtExceptionHandler previous =
+                    Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+                if (thread != Looper.getMainLooper().getThread()
+                        && isSdkCrash(error)) {
+                    Log.e(TAG, "swallowed Poolakey background crash", error);
+                    RakhtkanBazaarBillingPlugin owner = sdkGuardOwner;
+                    if (owner != null) owner.onSdkBackgroundCrash();
+                    return;
+                }
+                if (previous != null) {
+                    previous.uncaughtException(thread, error);
+                }
+            });
+            sdkGuardInstalled = true;
+        }
+    }
+
+    private static boolean isSdkCrash(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            for (StackTraceElement frame : t.getStackTrace()) {
+                if (frame.getClassName().startsWith("ir.cafebazaar.poolakey")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void onSdkBackgroundCrash() {
+        Connection deadConnection;
+        List<ConnectCallback> waiting;
+        synchronized (lock) {
+            deadConnection = connection;
+            connection = null;
+            payment = null;
+            connected = false;
+            connecting = false;
+            connectGeneration++;
+            waiting = new ArrayList<>(waitingForConnect);
+            waitingForConnect.clear();
+        }
+        for (ConnectCallback callback : waiting) {
+            runOnUi(() -> {
+                try {
+                    callback.onConnect(false);
+                } catch (Throwable t) {
+                    Log.e(TAG, "connect waiter failed after SDK crash", t);
+                }
+            });
+        }
+        if (deadConnection != null) {
+            try {
+                deadConnection.disconnect();
+            } catch (Throwable ignored) {
+                // Disconnecting after a crash must not crash us again.
+            }
+        }
+        // Free a restore stuck behind the crashed SDK thread now, not
+        // at its 60s timeout. No-op if that restore already answered.
+        Runnable abort;
+        synchronized (lock) {
+            abort = pendingRestoreAbort;
+            pendingRestoreAbort = null;
+        }
+        if (abort != null) {
+            try {
+                abort.run();
+            } catch (Throwable t) {
+                Log.e(TAG, "restore abort after SDK crash failed", t);
+            }
+        }
+        finishPendingPurchase("error");
+    }
+
     /// Runs operations one at a time, in arrival order.
     private void enqueueOperation(Runnable operation) {
         synchronized (lock) {
@@ -533,6 +699,33 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     /// fully reset, so the next purchase retries from scratch instead of
     /// reusing a broken connection.
     private void ensureConnected(ConnectCallback callback) {
+        // A connection that succeeded earlier proves nothing now: Bazaar
+        // may have been removed/disabled mid-session, and a queued
+        // purchase must not slip past the reachability gate on a stale ok.
+        boolean staleConnection;
+        synchronized (lock) {
+            staleConnection = connected && payment != null && connection != null
+                    && connection.getState() == ConnectionState.Connected.INSTANCE;
+        }
+        if (staleConnection && !isBazaarBillingReachable()) {
+            Connection deadConnection;
+            synchronized (lock) {
+                deadConnection = connection;
+                connection = null;
+                payment = null;
+                connected = false;
+                connectGeneration++;
+            }
+            if (deadConnection != null) {
+                try {
+                    deadConnection.disconnect();
+                } catch (Throwable ignored) {
+                    // Disconnecting a stale connection must not crash us.
+                }
+            }
+            runOnUi(() -> callback.onConnect(false));
+            return;
+        }
         final int generation;
         synchronized (lock) {
             if (connected && payment != null && connection != null
@@ -549,6 +742,14 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         Runnable timeout = () -> completeConnect(generation, false, "connect timed out");
         mainHandler.postDelayed(timeout, CONNECT_TIMEOUT_MS);
         try {
+            // Re-check at connect time (Bazaar may have been removed
+            // since the purchase/restore gate): never let Poolakey
+            // connect against a missing/broken Bazaar.
+            if (!isBazaarBillingReachable()) {
+                mainHandler.removeCallbacks(timeout);
+                completeConnect(generation, false, "Bazaar billing not reachable");
+                return;
+            }
             Context context = getContext();
             if (context == null) {
                 mainHandler.removeCallbacks(timeout);
