@@ -8,7 +8,8 @@ import {
   PRODUCTS, COIN_PRODUCTS, PACK_PRODUCTS
 } from './products.js';
 import {
-  purchase, grantProduct, hasProduct, paymentMode, priceText, storeName,
+  purchase, grantProduct, hasProduct, hasGrantedEntry, ackRecoveredEntries,
+  paymentMode, priceText, storeName,
   adsEnabled, rewardedAdAvailable, showRewardedAd
 } from './payments.js';
 import { sfx } from './audio.js';
@@ -183,19 +184,28 @@ export function openStore({ onClose } = {}) {
     busy = true;
     tray.root.classList.add('paying');
     let status;
+    let entryId = null;
     try {
-      status = await purchase(id);
+      ({ status, entryId } = await purchase(id));
     } catch (error) {
       status = 'error';
     } finally {
       busy = false;
       tray.root.classList.remove('paying');
     }
-    // Grant BEFORE the connected check: the native side already
-    // consumed a coin purchase before answering 'ok', so if this
-    // sheet closed while the payment sheet was up, returning first
-    // would eat the paid coins with no way back.
-    const granted = status === 'ok' ? grantProduct(id) : false;
+    // Grant (and ack) BEFORE the connected check: the native side
+    // already consumed a coin purchase and persisted its entry
+    // before answering 'ok', so if this sheet closed while the
+    // payment sheet was up, returning first would leave the paid
+    // coins ungranted until the next launch's restore. Granting
+    // records the entry id in the same save; the ack then drains
+    // the entry native-side. If the process dies anywhere before
+    // the ack, the entry is redelivered next launch — granted then,
+    // or deduped on the recorded id if this grant already saved.
+    const granted = status === 'ok' ? grantProduct(id, entryId) : false;
+    if (status === 'ok' && entryId && hasGrantedEntry(entryId)) {
+      ackRecoveredEntries([entryId]);
+    }
     if (!tray.root.isConnected) return;
     if (status === 'ok') {
       if (granted) {
