@@ -74,8 +74,9 @@ export function hasProduct(id) {
   return state.purchases.includes(id);
 }
 
-/// Asks the payment service to charge for a product. Resolves 'ok', 'cancel'
-/// or 'error'; it never rejects.
+/// Asks the payment service to charge for a product. Resolves 'ok',
+/// 'cancel', 'unavailable' (store app missing), 'unavailable-service'
+/// (store installed, billing service broken) or 'error'; never rejects.
 export function purchase(id) {
   if (!PRODUCTS[id]) return Promise.resolve('error');
   const native = bridge();
@@ -89,7 +90,7 @@ export function purchase(id) {
       clearTimeout(timer);
       delete window.rakhtkanBillingResult;
       resolve(status === 'ok' || status === 'cancel' || status === 'unavailable'
-        ? status : 'error');
+        || status === 'unavailable-service' ? status : 'error');
     };
     // The native side answers with its own timeout too; this is the last
     // line of defence so the store can never hang on a dead bridge.

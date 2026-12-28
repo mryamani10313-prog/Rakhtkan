@@ -9,7 +9,10 @@
 //
 // Flow:
 //   - purchase(id): the native plugin opens the Myket payment sheet and
-//     resolves { status: 'ok' | 'cancel' | 'error' | 'unavailable' }.
+//     resolves { status: 'ok' | 'cancel' | 'error' | 'unavailable' |
+//     'unavailable-service' } ('unavailable' = store app missing,
+//     'unavailable-service' = installed but its billing service is
+//     broken; the store sheet words each one honestly).
 //     Only 'ok' means
 //     Myket took the money (and, for coins, already consumed the purchase),
 //     so only 'ok' is handed to window.rakhtkanBillingResult as 'ok'.
@@ -72,7 +75,7 @@ function installBridge(plugin, store) {
         .then(() => plugin.purchase({ productId }))
         .then((answer) => {
           const status = answer && (answer.status === 'ok' || answer.status === 'cancel'
-            || answer.status === 'unavailable')
+            || answer.status === 'unavailable' || answer.status === 'unavailable-service')
             ? answer.status
             : 'error';
           if (typeof window.rakhtkanBillingResult === 'function') {

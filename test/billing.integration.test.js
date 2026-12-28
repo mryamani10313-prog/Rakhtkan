@@ -125,6 +125,34 @@ test('myket not installed (unavailable): grants nothing, no crash', async () => 
   assert.deepEqual(state.purchases, []); assert.deepEqual(state.owned, []);
 });
 
+test('myket installed but service broken (unavailable-service): distinct status, grants nothing', async () => {
+  globalThis.localStorage = makeStorage(); globalThis.window = {};
+  const { state } = await import('../src/state.js');
+  const payments = await import('../src/payments.js');
+  reset(state);
+  await loadBridge(plugin('unavailable-service'));
+  for (const id of IDS) {
+    const status = await payments.purchase(id);
+    assert.equal(status, 'unavailable-service', id);
+    if (status === 'ok') payments.grantProduct(id);
+  }
+  assert.equal(state.coins, 0); assert.equal(state.pro, false);
+  assert.deepEqual(state.purchases, []); assert.deepEqual(state.owned, []);
+});
+
+test('store sheet grants an ok purchase before the disconnected-sheet check', async () => {
+  // Regression guard: native consumes coins before answering 'ok', so
+  // pay() must grant before `if (!tray.root.isConnected) return;` or a
+  // sheet closed during payment eats the paid coins.
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../src/storePanel.js', import.meta.url), 'utf8');
+  const pay = src.slice(src.indexOf('const pay = async'));
+  const grantAt = pay.indexOf('grantProduct(id)');
+  const connectedAt = pay.indexOf('if (!tray.root.isConnected) return;');
+  assert.ok(grantAt !== -1 && connectedAt !== -1 && grantAt < connectedAt,
+    'grantProduct must run before the isConnected return in pay()');
+});
+
 test('restore rejecting (setup failure) never breaks purchase flow', async () => {
   globalThis.localStorage = makeStorage(); globalThis.window = {};
   const { state } = await import('../src/state.js');

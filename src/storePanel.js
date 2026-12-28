@@ -191,9 +191,14 @@ export function openStore({ onClose } = {}) {
       busy = false;
       tray.root.classList.remove('paying');
     }
+    // Grant BEFORE the connected check: the native side already
+    // consumed a coin purchase before answering 'ok', so if this
+    // sheet closed while the payment sheet was up, returning first
+    // would eat the paid coins with no way back.
+    const granted = status === 'ok' ? grantProduct(id) : false;
     if (!tray.root.isConnected) return;
     if (status === 'ok') {
-      if (grantProduct(id)) {
+      if (granted) {
         sfx('win');
         haptic('impact');
         toast(PRODUCTS[id].kind === 'coins' ? `${fa(PRODUCTS[id].coins)} سکه گرفتی!` : `${PRODUCTS[id].name} مال توئه!`);
@@ -202,6 +207,8 @@ export function openStore({ onClose } = {}) {
       toast('خرید لغو شد');
     } else if (status === 'unavailable') {
       toast(`${storeName()} روی گوشی نصب نیست؛ اول ${storeName()} رو نصب کن، بعد دوباره امتحان کن`);
+    } else if (status === 'unavailable-service') {
+      toast(`${storeName()} نصب است ولی سرویس پرداختش جواب نمی‌دهد؛ ${storeName()} رو باز و به‌روز کن، اینترنت رو چک کن و دوباره امتحان کن`);
     } else {
       toast(`پرداخت انجام نشد؛ اینترنت و برنامهٔ ${storeName()} رو چک کن و دوباره امتحان کن`);
     }

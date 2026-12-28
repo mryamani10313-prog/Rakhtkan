@@ -57,6 +57,13 @@
 //     exception guard also keeps SDK background threads (inventory /
 //     consume, which catch only IabException inside the SDK) from
 //     killing the process; main-thread exceptions are never swallowed.
+//   - Every queued operation carries a generation id, and the slot is
+//     freed only by the operation that actually holds it, exactly
+//     once. A purchase merely queued behind the startup restore is
+//     therefore never answered 'error' by that restore's SDK crash
+//     while its own payment sheet opens: only a purchase already
+//     running when the SDK died is answered, and a queued one keeps
+//     its own answer from its own start.
 //
 // The RSA public key below is a PUBLIC key: it ships in the app on purpose
 // (Myket verifies purchase signatures against it) and is not a secret.
@@ -88,6 +95,7 @@ import ir.myket.billingclient.util.Purchase;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Queue;
 
@@ -141,15 +149,37 @@ public class RakhtkanBillingPlugin extends Plugin {
     // One SDK operation at a time (restore query/consume chain or one
     // purchase). Extra work waits in this queue instead of colliding
     // inside the SDK, whose async-operation flag errors or throws.
+    // Every operation carries a generation id from enqueue to release,
+    // and the slot is freed only by the operation that actually holds
+    // it, exactly once: a queued operation can never be finished in
+    // place of the one running ahead of it, and no finish path can
+    // free the slot (or start the next operation) twice.
     private boolean operationBusy = false;
-    private final Queue<Runnable> operationQueue = new ArrayDeque<>();
+    private long nextOperationId = 0;
+    private long runningOperationId = 0;
+    private final Queue<QueuedOperation> operationQueue = new ArrayDeque<>();
+
+    private static final class QueuedOperation {
+        final long id;
+        final Runnable body;
+
+        QueuedOperation(long id, Runnable body) {
+            this.id = id;
+            this.body = body;
+        }
+    }
 
     // One purchase at a time: the store sheet already blocks double taps,
     // and the JS seam holds a single callback per purchase.
     private PluginCall pendingPurchaseCall;
     private String pendingPurchaseSku;
     private Runnable purchaseTimeout;
-    private boolean purchaseHoldsOperation = false;
+    // Generation id of this purchase's operation, 0 until it is
+    // enqueued. It says WHICH operation the purchase is, not that it
+    // holds the slot: while queued behind a restore its id differs
+    // from runningOperationId, and only equality means it has
+    // actually started.
+    private long pendingPurchaseOperationId = 0;
 
     // Abort hook for the restore currently holding the operation slot, so
     // an SDK background crash frees the slot at once instead of leaving
@@ -176,11 +206,17 @@ public class RakhtkanBillingPlugin extends Plugin {
     }
 
     /// Starts the Myket payment sheet for one product. Resolves with
-    /// { status: 'ok' | 'cancel' | 'error' | 'unavailable' }. The call is
-    /// kept alive until Myket answers, which can take a while (the user
-    /// is in the sheet). It never throws and never crashes the game.
+    /// { status: 'ok' | 'cancel' | 'error' | 'unavailable' |
+    /// 'unavailable-service' } ('unavailable' = Myket not installed or
+    /// disabled, 'unavailable-service' = installed but its billing
+    /// service/receiver does not resolve, so JS can say which). The
+    /// call is kept alive until Myket answers, which can take a while
+    /// (the user is in the sheet). It never throws and never crashes
+    /// the game.
     @PluginMethod
     public void purchase(PluginCall call) {
+        boolean accepted = false;
+        long operationId = 0;
         try {
             String sku = call.getString("productId");
             if (sku == null || !SKUS.contains(sku)) {
@@ -194,6 +230,8 @@ public class RakhtkanBillingPlugin extends Plugin {
                 }
                 pendingPurchaseCall = call;
                 pendingPurchaseSku = sku;
+                pendingPurchaseOperationId = 0;
+                accepted = true;
             }
             call.setKeepAlive(true);
             installSdkThreadGuard();
@@ -203,22 +241,42 @@ public class RakhtkanBillingPlugin extends Plugin {
             // hardcoded-Chrome custom tab (see header note). Never enter
             // the SDK in that state; JS shows a Persian install message.
             if (!isMyketBillingReachable()) {
-                finishPendingPurchase("unavailable");
+                finishPendingPurchase(unavailableStatus(), 0);
                 return;
             }
             synchronized (lock) {
-                purchaseHoldsOperation = true;
+                operationId = ++nextOperationId;
+                pendingPurchaseOperationId = operationId;
             }
-            enqueueOperation(() -> startPurchase(sku));
+            final long purchaseOperationId = operationId;
+            enqueueOperation(purchaseOperationId,
+                    () -> startPurchase(sku, purchaseOperationId));
         } catch (Throwable t) {
             Log.e(TAG, "purchase failed", t);
-            finishPendingPurchase("error");
+            // Only ever answer THIS call's purchase, never another
+            // purchase that happens to be pending.
+            if (accepted) finishPendingPurchase("error", operationId);
         }
     }
 
-    private void startPurchase(String sku) {
+    /// True only while this exact purchase is still the pending one AND
+    /// still holds the operation slot. A setup callback can arrive
+    /// after its purchase was already answered (SDK crash, timeout)
+    /// and a newer purchase is pending/running; such a stale callback
+    /// must be a no-op, never arm a timeout or open the answered
+    /// purchase's sheet.
+    private boolean isPurchaseRunning(long operationId) {
+        synchronized (lock) {
+            return pendingPurchaseCall != null
+                    && pendingPurchaseOperationId == operationId
+                    && runningOperationId == operationId;
+        }
+    }
+
+    private void startPurchase(String sku, long operationId) {
         ensureSetup(ok -> {
             try {
+                if (!isPurchaseRunning(operationId)) return;
                 Activity activity = getActivity();
                 IabHelper currentHelper;
                 synchronized (lock) {
@@ -226,23 +284,25 @@ public class RakhtkanBillingPlugin extends Plugin {
                 }
                 if (!ok || currentHelper == null || activity == null
                         || activity.isFinishing() || activity.isDestroyed()) {
-                    finishPendingPurchase("error");
+                    finishPendingPurchase("error", operationId);
                     return;
                 }
-                armPurchaseTimeout();
+                armPurchaseTimeout(operationId);
                 runOnUi(() -> {
                     try {
+                        if (!isPurchaseRunning(operationId)) return;
                         currentHelper.launchPurchaseFlow(activity, sku,
-                                (result, purchase) -> onPurchaseFinished(result, purchase),
+                                (result, purchase) ->
+                                        onPurchaseFinished(result, purchase, operationId),
                                 DEVELOPER_PAYLOAD);
                     } catch (Throwable t) {
                         Log.e(TAG, "launchPurchaseFlow failed", t);
-                        finishPendingPurchase("error");
+                        finishPendingPurchase("error", operationId);
                     }
                 });
             } catch (Throwable t) {
                 Log.e(TAG, "startPurchase failed", t);
-                finishPendingPurchase("error");
+                finishPendingPurchase("error", operationId);
             }
         });
     }
@@ -269,14 +329,18 @@ public class RakhtkanBillingPlugin extends Plugin {
                 call.resolve(result);
                 return;
             }
-            enqueueOperation(() -> startRestore(call));
+            final long operationId;
+            synchronized (lock) {
+                operationId = ++nextOperationId;
+            }
+            enqueueOperation(operationId, () -> startRestore(call, operationId));
         } catch (Throwable t) {
             Log.e(TAG, "restore failed", t);
             safeReject(call, "restore failed");
         }
     }
 
-    private void startRestore(PluginCall call) {
+    private void startRestore(PluginCall call, long operationId) {
         // Answer exactly once, whatever the SDK does, and always free the
         // operation slot so a later purchase is never stuck behind us.
         final boolean[] answered = {false};
@@ -287,7 +351,7 @@ public class RakhtkanBillingPlugin extends Plugin {
             }
             Log.e(TAG, "restore timed out");
             safeReject(call, "inventory query timed out");
-            finishOperation();
+            finishOperation(operationId);
         };
         mainHandler.postDelayed(timeout, RESTORE_TIMEOUT_MS);
         synchronized (lock) {
@@ -298,7 +362,7 @@ public class RakhtkanBillingPlugin extends Plugin {
                 }
                 mainHandler.removeCallbacks(timeout);
                 safeReject(call, "inventory query failed");
-                finishOperation();
+                finishOperation(operationId);
             };
         }
         ensureSetup(ok -> {
@@ -314,12 +378,12 @@ public class RakhtkanBillingPlugin extends Plugin {
                     }
                     mainHandler.removeCallbacks(timeout);
                     safeReject(call, "billing setup failed");
-                    finishOperation();
+                    finishOperation(operationId);
                     return;
                 }
                 currentHelper.queryInventoryAsync(true, SKUS, (result, inventory) -> {
                     try {
-                        onRestoreFinished(call, result, inventory, answered, timeout);
+                        onRestoreFinished(call, result, inventory, answered, timeout, operationId);
                     } catch (Throwable t) {
                         Log.e(TAG, "onRestoreFinished failed", t);
                         synchronized (lock) {
@@ -328,7 +392,7 @@ public class RakhtkanBillingPlugin extends Plugin {
                         }
                         mainHandler.removeCallbacks(timeout);
                         safeReject(call, "inventory query failed");
-                        finishOperation();
+                        finishOperation(operationId);
                     }
                 });
             } catch (Throwable t) {
@@ -339,7 +403,7 @@ public class RakhtkanBillingPlugin extends Plugin {
                 }
                 mainHandler.removeCallbacks(timeout);
                 safeReject(call, "inventory query failed");
-                finishOperation();
+                finishOperation(operationId);
             }
         });
     }
@@ -384,6 +448,14 @@ public class RakhtkanBillingPlugin extends Plugin {
             Log.e(TAG, "Myket reachability check failed", t);
             return false;
         }
+    }
+
+    /// Which 'unavailable' this is, for an honest player message:
+    /// Myket absent/disabled is 'unavailable' (install it); Myket
+    /// present but neither billing endpoint resolving is
+    /// 'unavailable-service' (open/update Myket, check connection).
+    private String unavailableStatus() {
+        return isPackageUsable(MYKET_PACKAGE) ? "unavailable-service" : "unavailable";
     }
 
     // ------------------------------------------------- SDK thread guard
@@ -435,6 +507,20 @@ public class RakhtkanBillingPlugin extends Plugin {
     }
 
     private void onSdkBackgroundCrash() {
+        // Snapshot BEFORE anything frees the slot: aborting the restore
+        // below starts the next queued operation at once, so afterwards
+        // a purchase that was merely queued behind that restore would
+        // look like the crashed one and get answered 'error' while its
+        // payment sheet opens. Only a purchase whose operation was
+        // already running when the SDK died is answered here; a queued
+        // purchase keeps its own answer from its own start.
+        long crashedPurchaseId;
+        synchronized (lock) {
+            crashedPurchaseId = pendingPurchaseCall != null
+                    && pendingPurchaseOperationId != 0
+                    && pendingPurchaseOperationId == runningOperationId
+                    ? pendingPurchaseOperationId : 0;
+        }
         IabHelper deadHelper;
         List<SetupCallback> waiting;
         synchronized (lock) {
@@ -476,37 +562,59 @@ public class RakhtkanBillingPlugin extends Plugin {
                 Log.e(TAG, "restore abort after SDK crash failed", t);
             }
         }
-        finishPendingPurchase("error");
+        if (crashedPurchaseId != 0) {
+            finishPendingPurchase("error", crashedPurchaseId);
+        }
     }
 
-    /// Runs operations one at a time, in arrival order.
-    private void enqueueOperation(Runnable operation) {
+    /// Runs operations one at a time, in arrival order. The caller
+    /// reserves operationId (under lock, from nextOperationId) before
+    /// enqueueing, so the operation's identity is known before it can
+    /// possibly start.
+    private void enqueueOperation(long operationId, Runnable operation) {
+        QueuedOperation queued = new QueuedOperation(operationId, operation);
         synchronized (lock) {
             if (operationBusy) {
-                operationQueue.add(operation);
+                operationQueue.add(queued);
                 return;
             }
             operationBusy = true;
+            runningOperationId = operationId;
         }
-        runOperation(operation);
+        runOperation(queued);
     }
 
-    private void runOperation(Runnable operation) {
+    private void runOperation(QueuedOperation operation) {
         try {
-            operation.run();
+            operation.body.run();
         } catch (Throwable t) {
             Log.e(TAG, "operation failed", t);
-            finishOperation();
+            // If this operation was the pending purchase, answer it
+            // 'error' (which also releases the slot); for any other
+            // operation the id check makes this a no-op and the slot
+            // is freed directly. Either way exactly once.
+            finishPendingPurchase("error", operation.id);
+            finishOperation(operation.id);
         }
     }
 
-    private void finishOperation() {
-        Runnable next;
+    /// Frees the slot for exactly the operation that holds it, exactly
+    /// once. A stale or repeated finish (its id no longer running) is
+    /// a no-op: it must not start the next operation a second time or
+    /// mark the slot free while another operation is running.
+    private void finishOperation(long operationId) {
+        QueuedOperation next;
         synchronized (lock) {
+            if (operationId == 0 || runningOperationId != operationId) return;
             next = operationQueue.poll();
-            if (next == null) operationBusy = false;
+            if (next == null) {
+                runningOperationId = 0;
+                operationBusy = false;
+                return;
+            }
+            runningOperationId = next.id;
         }
-        if (next != null) runOperation(next);
+        runOperation(next);
     }
 
     /// Runs `callback` once the billing service is connected, with
@@ -625,17 +733,27 @@ public class RakhtkanBillingPlugin extends Plugin {
         }
     }
 
-    private void armPurchaseTimeout() {
-        disarmPurchaseTimeout();
+    private void armPurchaseTimeout(long operationId) {
         Runnable timeout = () -> {
             Log.e(TAG, "purchase timed out");
             // A payment completed after this is recovered by restore()
             // on the next launch; freeing the slot beats hanging forever.
-            finishPendingPurchase("error");
+            finishPendingPurchase("error", operationId);
         };
+        Runnable previous;
         synchronized (lock) {
+            // Only the purchase still pending and running may arm (or
+            // disarm) a timeout; a stale arming must not cancel a
+            // newer purchase's timeout.
+            if (pendingPurchaseCall == null
+                    || pendingPurchaseOperationId != operationId
+                    || runningOperationId != operationId) {
+                return;
+            }
+            previous = purchaseTimeout;
             purchaseTimeout = timeout;
         }
+        if (previous != null) mainHandler.removeCallbacks(previous);
         mainHandler.postDelayed(timeout, PURCHASE_TIMEOUT_MS);
     }
 
@@ -648,10 +766,13 @@ public class RakhtkanBillingPlugin extends Plugin {
         if (timeout != null) mainHandler.removeCallbacks(timeout);
     }
 
-    private void onPurchaseFinished(IabResult result, Purchase purchase) {
+    private void onPurchaseFinished(IabResult result, Purchase purchase, long operationId) {
         try {
             String sku;
             synchronized (lock) {
+                // A late result for an already-answered purchase must
+                // never answer (or consume for) a newer pending one.
+                if (pendingPurchaseOperationId != operationId) return;
                 sku = pendingPurchaseSku;
             }
             if (sku == null) return; // already answered (e.g. timed out)
@@ -660,22 +781,22 @@ public class RakhtkanBillingPlugin extends Plugin {
                 String status = (response == RESPONSE_USER_CANCELED
                         || response == RESPONSE_USER_CANCELED_SDK) ? "cancel" : "error";
                 if (result != null) Log.i(TAG, "purchase ended: " + result.getMessage());
-                finishPendingPurchase(status);
+                finishPendingPurchase(status, operationId);
                 return;
             }
             if (!sku.equals(purchase.getSku())) {
                 Log.e(TAG, "purchase sku mismatch: " + purchase.getSku());
-                finishPendingPurchase("error");
+                finishPendingPurchase("error", operationId);
                 return;
             }
             if (!DEVELOPER_PAYLOAD.equals(purchase.getDeveloperPayload())) {
                 Log.e(TAG, "developer payload mismatch, ignoring purchase");
-                finishPendingPurchase("error");
+                finishPendingPurchase("error", operationId);
                 return;
             }
             if (purchase.getPurchaseState() != PURCHASE_STATE_PURCHASED) {
                 Log.e(TAG, "purchase not in purchased state: " + purchase.getPurchaseState());
-                finishPendingPurchase("error");
+                finishPendingPurchase("error", operationId);
                 return;
             }
             if (CONSUMABLES.contains(purchase.getSku())) {
@@ -686,35 +807,43 @@ public class RakhtkanBillingPlugin extends Plugin {
                     currentHelper = helper;
                 }
                 if (currentHelper == null) {
-                    finishPendingPurchase("error");
+                    finishPendingPurchase("error", operationId);
                     return;
                 }
                 currentHelper.consumeAsync(purchase, (consumed, consumeResult) -> {
                     try {
                         if (consumeResult != null && consumeResult.isSuccess()) {
-                            finishPendingPurchase("ok");
+                            finishPendingPurchase("ok", operationId);
                         } else {
                             Log.e(TAG, "consume failed: "
                                     + (consumeResult == null ? "null" : consumeResult.getMessage()));
-                            finishPendingPurchase("error");
+                            finishPendingPurchase("error", operationId);
                         }
                     } catch (Throwable t) {
                         Log.e(TAG, "consume callback failed", t);
-                        finishPendingPurchase("error");
+                        finishPendingPurchase("error", operationId);
                     }
                 });
             } else {
                 // Pro and packs stay owned in Myket; never consume them.
-                finishPendingPurchase("ok");
+                finishPendingPurchase("ok", operationId);
             }
         } catch (Throwable t) {
             Log.e(TAG, "onPurchaseFinished failed", t);
-            finishPendingPurchase("error");
+            finishPendingPurchase("error", operationId);
         }
     }
 
     private void onRestoreFinished(PluginCall call, IabResult result, Inventory inventory,
-                                   boolean[] answered, Runnable timeout) {
+                                   boolean[] answered, Runnable timeout, long operationId) {
+        // A late query result for a restore that already answered
+        // (SDK-crash abort / timeout rejected it and freed the slot)
+        // must consume NOTHING: the JS side will never hear
+        // `recovered`, so the coins would be eaten unreported. Left
+        // unconsumed, the next restore sees them and reports them.
+        synchronized (lock) {
+            if (answered[0]) return;
+        }
         if (result == null || result.isFailure() || inventory == null) {
             synchronized (lock) {
                 if (answered[0]) return;
@@ -723,7 +852,7 @@ public class RakhtkanBillingPlugin extends Plugin {
             mainHandler.removeCallbacks(timeout);
             safeReject(call, "inventory query failed: "
                     + (result == null ? "?" : result.getMessage()));
-            finishOperation();
+            finishOperation(operationId);
             return;
         }
         List<String> owned = new ArrayList<>();
@@ -740,20 +869,26 @@ public class RakhtkanBillingPlugin extends Plugin {
             }
         }
         if (toConsume.isEmpty()) {
-            resolveRestore(call, owned, new ArrayList<>(), answered, timeout);
+            resolveRestore(call, owned, new ArrayList<>(), answered, timeout, operationId);
             return;
         }
         // Consume the stranded coin purchases one by one, then report only
         // the ones Myket confirmed as consumed.
         List<String> recovered = new ArrayList<>();
-        consumeNext(call, owned, toConsume, recovered, 0, answered, timeout);
+        consumeNext(call, owned, toConsume, recovered, 0, answered, timeout, operationId);
     }
 
     private void consumeNext(PluginCall call, List<String> owned,
                              List<Purchase> toConsume, List<String> recovered, int index,
-                             boolean[] answered, Runnable timeout) {
+                             boolean[] answered, Runnable timeout, long operationId) {
+        // Answered mid-chain (abort/timeout): stop consuming. The slot
+        // was already freed by whoever answered; the rest stays
+        // unconsumed for the next restore to report.
+        synchronized (lock) {
+            if (answered[0]) return;
+        }
         if (index >= toConsume.size()) {
-            resolveRestore(call, owned, recovered, answered, timeout);
+            resolveRestore(call, owned, recovered, answered, timeout, operationId);
             return;
         }
         Purchase purchase = toConsume.get(index);
@@ -762,7 +897,7 @@ public class RakhtkanBillingPlugin extends Plugin {
             currentHelper = helper;
         }
         if (currentHelper == null) {
-            resolveRestore(call, owned, recovered, answered, timeout);
+            resolveRestore(call, owned, recovered, answered, timeout, operationId);
             return;
         }
         try {
@@ -774,16 +909,16 @@ public class RakhtkanBillingPlugin extends Plugin {
                 } catch (Throwable t) {
                     Log.e(TAG, "restore consume callback failed", t);
                 }
-                consumeNext(call, owned, toConsume, recovered, index + 1, answered, timeout);
+                consumeNext(call, owned, toConsume, recovered, index + 1, answered, timeout, operationId);
             });
         } catch (Throwable t) {
             Log.e(TAG, "restore consumeAsync failed", t);
-            consumeNext(call, owned, toConsume, recovered, index + 1, answered, timeout);
+            consumeNext(call, owned, toConsume, recovered, index + 1, answered, timeout, operationId);
         }
     }
 
     private void resolveRestore(PluginCall call, List<String> owned, List<String> recovered,
-                                boolean[] answered, Runnable timeout) {
+                                boolean[] answered, Runnable timeout, long operationId) {
         synchronized (lock) {
             if (answered[0]) return;
             answered[0] = true;
@@ -798,7 +933,7 @@ public class RakhtkanBillingPlugin extends Plugin {
             Log.e(TAG, "resolveRestore failed", t);
             safeReject(call, "restore failed");
         }
-        finishOperation();
+        finishOperation(operationId);
     }
 
     private static JSArray toJsArray(List<String> values) {
@@ -807,32 +942,48 @@ public class RakhtkanBillingPlugin extends Plugin {
         return array;
     }
 
-    /// Answers the one pending purchase (if any) exactly once, frees the
-    /// slot and lets the next queued operation run. Must be the only
-    /// place a purchase call is resolved.
-    private void finishPendingPurchase(String status) {
+    /// Answers the pending purchase only if it is the operation the
+    /// caller means (expectedOperationId; 0 = not enqueued yet). A
+    /// stale callback for an already-answered purchase is a no-op and
+    /// can neither answer a newer purchase nor free its slot. The
+    /// slot is released only when this purchase's operation is the
+    /// one actually running; a purchase answered before its operation
+    /// started is dropped from the queue instead, so its sheet never
+    /// opens after the answer and the running operation keeps its
+    /// slot. Must be the only place a purchase call is resolved.
+    private void finishPendingPurchase(String status, long expectedOperationId) {
         PluginCall call;
-        boolean releaseOperation;
+        long releaseOperationId = 0;
         synchronized (lock) {
+            if (pendingPurchaseCall == null) return;
+            if (pendingPurchaseOperationId != expectedOperationId) return;
             call = pendingPurchaseCall;
+            long operationId = pendingPurchaseOperationId;
             pendingPurchaseCall = null;
             pendingPurchaseSku = null;
-            releaseOperation = purchaseHoldsOperation;
-            purchaseHoldsOperation = false;
+            pendingPurchaseOperationId = 0;
+            if (operationId != 0) {
+                if (operationId == runningOperationId) {
+                    releaseOperationId = operationId;
+                } else {
+                    Iterator<QueuedOperation> queued = operationQueue.iterator();
+                    while (queued.hasNext()) {
+                        if (queued.next().id == operationId) queued.remove();
+                    }
+                }
+            }
         }
         disarmPurchaseTimeout();
-        if (call != null) {
-            JSObject result = new JSObject();
-            result.put("status", status);
-            runOnUi(() -> {
-                try {
-                    call.resolve(result);
-                } catch (Throwable t) {
-                    Log.e(TAG, "purchase resolve failed", t);
-                }
-            });
-            if (releaseOperation) finishOperation();
-        }
+        JSObject result = new JSObject();
+        result.put("status", status);
+        runOnUi(() -> {
+            try {
+                call.resolve(result);
+            } catch (Throwable t) {
+                Log.e(TAG, "purchase resolve failed", t);
+            }
+        });
+        if (releaseOperationId != 0) finishOperation(releaseOperationId);
     }
 
     private void safeReject(PluginCall call, String message) {
