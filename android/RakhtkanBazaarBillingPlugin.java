@@ -7,8 +7,12 @@
 // Both plugins register under the same Capacitor name "RakhtkanBilling" and
 // speak the same contract to src/billingBridge.js / src/payments.js:
 //   ping()            -> { ok: true, store: 'bazaar', rsaConfigured: bool }
-//   purchase(sku)     -> { status: 'ok' | 'cancel' | 'error' | 'unavailable' }
-//   restore()         -> { owned: [...], recovered: [...] } (rejects on failure)
+//   purchase(sku)     -> { status: 'ok' | 'cancel' | 'error' | 'unavailable',
+//                          entryId?: string }  (entryId on a coin 'ok', below)
+//   restore()         -> { owned: [...],
+//                          recovered: [{ id, productId }, ...] }
+//                        (rejects on failure)
+//   ackRecovered(ids) -> { ok: true, remaining: n }
 //
 // Rules this plugin never breaks (same as the Myket plugin):
 //   - Nothing is reported 'ok' unless Poolakey itself reports a successful,
@@ -17,15 +21,20 @@
 //   - A cancelled purchase reports 'cancel' and grants nothing.
 //   - A failed purchase reports 'error' and grants nothing.
 //   - Coins (consumables) are consumed BEFORE 'ok' is reported, so the game
-//     only grants coins Bazaar has already consumed; a crash between payment
-//     and grant is recovered by restore().
-//   - A consume Bazaar confirms only after its restore/purchase was already
-//     answered (consume deadline, purchase timeout, SDK crash guard) is
-//     persisted in SharedPreferences before anything reports it, and the
-//     next restore drains it as `recovered`, clearing the persisted entry
-//     only after that restore actually resolved to JS. Closing the game
-//     in between therefore neither loses the paid coins nor grants them
-//     twice.
+//     only grants coins Bazaar has already consumed.
+//   - Every consumed coin purchase — the normal purchase path included,
+//     not only late ones — is first persisted in SharedPreferences as a
+//     lateRecovered entry with a unique id, BEFORE anything reports it to
+//     JS (the purchase 'ok' carries the id as entryId; restore reports it
+//     in `recovered`). The entry is drained ONLY when JS acks its id via
+//     ackRecovered, which JS sends after granting the coins and recording
+//     the id in the same save. Resolving to JS never drains anything:
+//     if the process dies between the native resolve and the JS grant,
+//     the un-acked entry is simply delivered again by the next restore;
+//     if it dies after the grant+save but before the ack, that redelivery
+//     is a no-op because JS dedups on the recorded id (and acks then).
+//     Closing the game at any point therefore neither loses the paid
+//     coins nor grants them twice.
 //   - Pro and the packs (non-consumables) are never consumed: consuming one
 //     would delete the player's ownership in Bazaar.
 //   - NOTHING in here may crash the game: every entry point and every SDK
@@ -89,6 +98,7 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Queue;
+import java.util.UUID;
 
 import kotlin.Unit;
 
@@ -118,9 +128,12 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     private static final List<String> CONSUMABLES = Arrays.asList(
             "coins-500", "coins-1500", "coins-4000");
 
-    // Persisted lateRecovered (see the field below): coin SKUs Bazaar
-    // already consumed but JS has not been told about yet. Stored as a
-    // comma-joined list; SKUs never contain commas.
+    // Persisted lateRecovered (see the field below): coin purchases
+    // Bazaar already consumed but JS has not acked yet. Stored as a
+    // comma-joined list of "id:sku" entries; ids are UUIDs and SKUs
+    // contain neither commas nor colons. Entries persisted by the
+    // previous build are bare SKUs; loading gives each a fresh id and
+    // rewrites the store in the new format.
     private static final String PREFS_NAME = "rakhtkan_bazaar_billing";
     private static final String PREF_LATE_RECOVERED = "late_recovered";
 
@@ -179,20 +192,40 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     // answered or its consume chain claimed the answer.
     private Runnable pendingRestoreAbort;
 
-    // Coin SKUs Bazaar has confirmed consumed but JS has not been told
-    // about yet: every restore-chain consume success lands here (and is
-    // persisted) before any restore reports it, and so does a purchase
-    // consume that succeeds only after that purchase was already
-    // answered 'error' (5-minute timeout or the SDK crash guard). The
-    // next restore that resolves reports these as recovered and drains
-    // them only after the resolve actually reached JS, so closing the
-    // game between consume and report neither loses the paid coins nor
-    // grants them twice. JS calls restore once at startup, so an entry
-    // added after that restore answered waits for the next launch.
-    // Mirrored to SharedPreferences on every change (commit, not apply:
-    // the entry must survive the process dying right after). Guarded
-    // by lock.
-    private final List<String> lateRecovered = new ArrayList<>();
+    // One consumed coin purchase JS has not acked yet. The id is
+    // unique per purchase: JS records it in the same save that grants
+    // the coins, so a redelivery of this entry after a lost ack is
+    // deduped JS-side instead of granting twice.
+    private static final class RecoveredEntry {
+        final String id;
+        final String sku;
+
+        RecoveredEntry(String id, String sku) {
+            this.id = id;
+            this.sku = sku;
+        }
+    }
+
+    // Coin purchases Bazaar has confirmed consumed but JS has not
+    // acked yet: EVERY consume success lands here (and is persisted)
+    // before anything reports it — a normal purchase's consume before
+    // its 'ok' resolve (the id rides along as entryId), a
+    // restore-chain consume before that restore reports it, and a
+    // purchase consume that succeeds only after that purchase was
+    // already answered 'error' (5-minute timeout or the SDK crash
+    // guard). An entry leaves this list ONLY through ackRecovered,
+    // which JS calls after granting the coins and recording the id
+    // in the same save; resolving to JS drains nothing. So if the
+    // process dies between the native resolve and the JS grant, the
+    // next restore delivers the entry again, and if it dies after
+    // the grant+save but before the ack, JS dedups the redelivery on
+    // the recorded id: closing the game at any point neither loses
+    // the paid coins nor grants them twice. JS calls restore once at
+    // startup, so an entry added after that restore answered waits
+    // for the next launch. Mirrored to SharedPreferences on every
+    // change (commit, not apply: the entry must survive the process
+    // dying right after). Guarded by lock.
+    private final List<RecoveredEntry> lateRecovered = new ArrayList<>();
     private boolean lateRecoveredLoaded = false;
 
     private interface ConnectCallback {
@@ -222,9 +255,11 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     }
 
     /// Starts the Cafe Bazaar payment sheet for one product. Resolves with
-    /// { status: 'ok' | 'cancel' | 'error' | 'unavailable' }. The call is
-    /// kept alive until Bazaar answers. It never throws and never crashes
-    /// the game.
+    /// { status: 'ok' | 'cancel' | 'error' | 'unavailable', entryId? } —
+    /// a coin 'ok' carries the id of the entry persisted before the
+    /// resolve, for JS to grant, record and ack (see the header). The
+    /// call is kept alive until Bazaar answers. It never throws and
+    /// never crashes the game.
     @PluginMethod
     public void purchase(PluginCall call) {
         boolean accepted = false;
@@ -412,17 +447,24 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 // the game grant them (see the header note).
                 consume(info.getPurchaseToken(), consumed -> {
                     if (consumed) {
-                        // If this purchase was already answered 'error'
+                        // Persist the entry (with its unique id)
+                        // BEFORE the 'ok' resolve, on this normal
+                        // path too: the resolve carries the id, JS
+                        // grants the coins, records the id in the
+                        // same save and acks, and only that ack
+                        // drains the entry. If the process dies
+                        // between this resolve and the JS grant — or
+                        // this purchase was already answered 'error'
                         // while the consume was in flight (5-minute
-                        // timeout, SDK crash guard) or the 'ok' resolve
-                        // itself failed, JS will never grant these coins
-                        // from the purchase answer: persist them as
-                        // lateRecovered so the next restore reports them
-                        // exactly once instead of the paid coins being
-                        // lost when the game closes.
-                        if (!finishPendingPurchase("ok", operationId)) {
-                            addLateRecovered(sku);
-                        }
+                        // timeout, SDK crash guard), or the resolve
+                        // itself fails — the un-acked entry is
+                        // delivered by the next restore instead of
+                        // the paid coins being lost when the game
+                        // closes; if it dies after the grant+save
+                        // but before the ack, JS dedups the
+                        // redelivery on the recorded id.
+                        String entryId = addLateRecovered(sku);
+                        finishPendingPurchase("ok", operationId, entryId);
                     } else {
                         Log.e(TAG, "consume failed after purchase; restore will recover");
                         finishPendingPurchase("error", operationId);
@@ -441,9 +483,12 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     /// Reports what Bazaar already knows: non-consumables the player owns
     /// (pro, packs) and consumable purchases that were paid for but never
     /// consumed — for example the app closed during a coin purchase. The
-    /// consumables are consumed here and returned as `recovered`, so the
-    /// web game can grant them exactly once. Resolves with
-    /// { owned: [...], recovered: [...] }. Never throws.
+    /// consumables are consumed here and returned as `recovered` entries
+    /// ({ id, productId }), together with any persisted entry JS has not
+    /// acked yet, so the web game can grant each exactly once and ack
+    /// the ids it granted. Resolving drains nothing; only ackRecovered
+    /// does. Resolves with { owned: [...], recovered: [...] }. Never
+    /// throws.
     @PluginMethod
     public void restore(PluginCall call) {
         try {
@@ -457,27 +502,29 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             // Poolakey must not even connect. Nothing can be owned
             // without the Bazaar app, but coins already consumed and
             // persisted as lateRecovered are still owed to the player,
-            // so drain those even here instead of stranding them until
-            // Bazaar comes back.
+            // so deliver those even here instead of stranding them
+            // until Bazaar comes back. Delivery drains nothing: the
+            // entries stay persisted until JS grants and acks them,
+            // so dying between this resolve and the JS grant loses
+            // nothing — the next restore delivers them again.
             if (!isBazaarBillingReachable()) {
-                List<String> drained;
+                List<RecoveredEntry> pending;
                 synchronized (lock) {
                     ensureLateRecoveredLoadedLocked();
-                    drained = new ArrayList<>(lateRecovered);
+                    pending = new ArrayList<>(lateRecovered);
                 }
                 try {
                     JSObject result = new JSObject();
                     result.put("owned", new JSArray());
-                    result.put("recovered", toJsArray(drained));
+                    result.put("recovered", toJsRecoveredArray(pending));
                     call.resolve(result);
                 } catch (Throwable t) {
-                    // Not delivered: keep the persisted entries for the
-                    // next restore instead of eating them unreported.
+                    // Not delivered: the persisted entries stay for
+                    // the next restore instead of being eaten
+                    // unreported.
                     Log.e(TAG, "restore resolve failed", t);
                     safeReject(call, "restore failed");
-                    return;
                 }
-                removeDeliveredLateRecovered(drained);
                 return;
             }
             final long operationId;
@@ -488,6 +535,42 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         } catch (Throwable t) {
             Log.e(TAG, "restore failed", t);
             safeReject(call, "restore failed");
+        }
+    }
+
+    /// JS acks the recovered entries it has granted (and recorded in
+    /// its save): exactly those entries are drained from the persisted
+    /// list, so they are never delivered again. This is the ONLY way
+    /// an entry leaves lateRecovered — a purchase/restore resolve
+    /// drains nothing, so dying between resolve and grant just means
+    /// the next restore redelivers, and JS dedups a redelivery whose
+    /// ack was lost. Unknown or already-acked ids are a no-op, so a
+    /// repeated ack is harmless. Never throws, never touches the SDK,
+    /// and needs no operation slot: it only edits the persisted list.
+    @PluginMethod
+    public void ackRecovered(PluginCall call) {
+        try {
+            List<String> ids = new ArrayList<>();
+            JSArray raw = call.getArray("ids");
+            if (raw != null) {
+                for (int i = 0; i < raw.length(); i++) {
+                    try {
+                        String id = raw.getString(i);
+                        if (id != null && !id.isEmpty()) ids.add(id);
+                    } catch (Throwable ignored) {
+                        // A malformed element acks nothing; the rest
+                        // of the list still counts.
+                    }
+                }
+            }
+            int remaining = removeAckedLateRecovered(ids);
+            JSObject result = new JSObject();
+            result.put("ok", true);
+            result.put("remaining", remaining);
+            call.resolve(result);
+        } catch (Throwable t) {
+            Log.e(TAG, "ackRecovered failed", t);
+            safeReject(call, "ack failed");
         }
     }
 
@@ -635,14 +718,17 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         Runnable[] consumeDeadlineRef = new Runnable[1];
         // Answer exactly once, always by resolving: coins already
         // consumed are persisted in lateRecovered (this chain's plus
-        // any an earlier restore/purchase left behind), and rejecting
-        // here would eat them unreported. The persisted entries are
-        // drained only after the resolve actually reaches JS; if it
-        // throws they stay persisted for the next restore. Whoever
-        // answers, the slot is released by the caller only when no
-        // consume is in flight.
+        // any un-acked entry an earlier restore/purchase left
+        // behind), and rejecting here would eat them unreported.
+        // Resolving drains NOTHING: the snapshot entries stay
+        // persisted until JS grants them and acks their ids, so if
+        // the process dies between this resolve and the JS grant
+        // the next restore delivers them again (and JS dedups a
+        // redelivery whose ack was lost). Whoever answers, the slot
+        // is released by the caller only when no consume is in
+        // flight.
         Runnable answerWithRecovered = () -> {
-            List<String> recoveredSnapshot;
+            List<RecoveredEntry> recoveredSnapshot;
             synchronized (lock) {
                 if (answered[0]) return;
                 answered[0] = true;
@@ -656,17 +742,14 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             try {
                 JSObject result = new JSObject();
                 result.put("owned", toJsArray(owned));
-                result.put("recovered", toJsArray(recoveredSnapshot));
+                result.put("recovered", toJsRecoveredArray(recoveredSnapshot));
                 call.resolve(result);
             } catch (Throwable t) {
+                // Not delivered: the entries stay persisted and
+                // un-acked for the next restore.
                 Log.e(TAG, "restore resolve failed", t);
                 safeReject(call, "restore failed");
-                return;
             }
-            // Delivered: drain exactly the snapshot. An entry a late
-            // consume persisted after the snapshot was taken is not
-            // in it and stays for the next restore.
-            removeDeliveredLateRecovered(recoveredSnapshot);
         };
         Runnable consumeDeadline = () -> {
             boolean consumeInFlight;
@@ -786,8 +869,9 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             // twice or lost. The success is persisted into
             // lateRecovered before any restore reports it: if this
             // restore already answered at its deadline, or the game
-            // closes before it answers, the next launch's restore
-            // drains it instead of the paid coins vanishing. The
+            // closes before it answers (or after it answers but
+            // before JS grants and acks), the next launch's restore
+            // delivers it instead of the paid coins vanishing. The
             // slot (held until now) is freed by the chain stopping
             // below, never while this consume was in the SDK.
             if (consumed) addLateRecovered(info.getProductId());
@@ -800,15 +884,36 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     //
     // The in-memory list mirrors SharedPreferences; every change is
     // committed synchronously so an entry survives the process dying
-    // right after a consume succeeds, and a drain survives it dying
-    // right after JS was told. Nothing here may throw into a billing
-    // callback: a persistence failure is logged and the in-memory
-    // list still carries the entry for this session.
+    // right after a consume succeeds, and an ack's drain survives it
+    // dying right after JS acked. Nothing here may throw into a
+    // billing callback: a persistence failure is logged and the
+    // in-memory list still carries the entry for this session.
+
+    /// A fresh entry id that collides with nothing already pending.
+    /// Caller must hold lock.
+    private String newEntryIdLocked() {
+        String id;
+        boolean taken;
+        do {
+            id = UUID.randomUUID().toString();
+            taken = false;
+            for (RecoveredEntry entry : lateRecovered) {
+                if (entry.id.equals(id)) {
+                    taken = true;
+                    break;
+                }
+            }
+        } while (taken);
+        return id;
+    }
 
     /// Loads the persisted entries once per process. Entries added
     /// before a Context was available were never persisted, so they
     /// are kept after the stored ones instead of being overwritten.
-    /// Caller must hold lock.
+    /// A bare SKU is an entry persisted by the previous build (no id
+    /// yet): it gets a fresh id here and the store is rewritten in
+    /// the "id:sku" format, so the id JS later dedups and acks on is
+    /// stable from this launch on. Caller must hold lock.
     private void ensureLateRecoveredLoadedLocked() {
         if (lateRecoveredLoaded) return;
         try {
@@ -817,16 +922,33 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             String stored = context
                     .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     .getString(PREF_LATE_RECOVERED, "");
-            List<String> merged = new ArrayList<>();
+            List<RecoveredEntry> merged = new ArrayList<>();
+            boolean migrated = false;
             if (stored != null && !stored.isEmpty()) {
-                for (String sku : stored.split(",")) {
-                    if (CONSUMABLES.contains(sku)) merged.add(sku);
+                for (String token : stored.split(",")) {
+                    int colon = token.indexOf(':');
+                    if (colon > 0) {
+                        String id = token.substring(0, colon);
+                        String sku = token.substring(colon + 1);
+                        boolean duplicate = false;
+                        for (RecoveredEntry entry : merged) {
+                            if (entry.id.equals(id)) duplicate = true;
+                        }
+                        if (CONSUMABLES.contains(sku) && !duplicate) {
+                            merged.add(new RecoveredEntry(id, sku));
+                        }
+                    } else if (CONSUMABLES.contains(token)) {
+                        merged.add(new RecoveredEntry(
+                                UUID.randomUUID().toString(), token));
+                        migrated = true;
+                    }
                 }
             }
             merged.addAll(lateRecovered);
             lateRecovered.clear();
             lateRecovered.addAll(merged);
             lateRecoveredLoaded = true;
+            if (migrated) persistLateRecoveredLocked();
         } catch (Throwable t) {
             Log.e(TAG, "lateRecovered load failed", t);
         }
@@ -848,9 +970,9 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 editor.remove(PREF_LATE_RECOVERED);
             } else {
                 StringBuilder joined = new StringBuilder();
-                for (String sku : lateRecovered) {
+                for (RecoveredEntry entry : lateRecovered) {
                     if (joined.length() > 0) joined.append(',');
-                    joined.append(sku);
+                    joined.append(entry.id).append(':').append(entry.sku);
                 }
                 editor.putString(PREF_LATE_RECOVERED, joined.toString());
             }
@@ -862,27 +984,39 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         }
     }
 
-    /// Records coins Bazaar confirmed consumed but JS has not been
-    /// told about yet, durably, before any restore reports them.
-    private void addLateRecovered(String sku) {
-        if (sku == null || !CONSUMABLES.contains(sku)) return;
+    /// Records coins Bazaar confirmed consumed but JS has not acked
+    /// yet, durably, BEFORE anything reports them, and returns the
+    /// entry's unique id (null for a non-consumable, which never
+    /// gets an entry: pro/packs stay owned in Bazaar and restore
+    /// re-reports them idempotently).
+    private String addLateRecovered(String sku) {
+        if (sku == null || !CONSUMABLES.contains(sku)) return null;
         synchronized (lock) {
             ensureLateRecoveredLoadedLocked();
-            lateRecovered.add(sku);
+            String id = newEntryIdLocked();
+            lateRecovered.add(new RecoveredEntry(id, sku));
             persistLateRecoveredLocked();
+            return id;
         }
     }
 
-    /// Drains exactly the entries a restore just delivered to JS
-    /// (one occurrence each: two identical coin packs are two
-    /// entries). Entries persisted after that restore's snapshot are
-    /// untouched and wait for the next restore.
-    private void removeDeliveredLateRecovered(List<String> delivered) {
-        if (delivered == null || delivered.isEmpty()) return;
+    /// Drains exactly the entries JS acked (it granted those coins
+    /// and recorded the ids in its save), durably, and returns how
+    /// many entries remain un-acked. Unknown ids match nothing, so
+    /// acking twice — or acking an entry a previous ack already
+    /// drained — is a harmless no-op. Entries JS has not acked are
+    /// untouched and will be delivered again by the next restore.
+    private int removeAckedLateRecovered(List<String> ids) {
         synchronized (lock) {
             ensureLateRecoveredLoadedLocked();
-            for (String sku : delivered) lateRecovered.remove(sku);
-            persistLateRecoveredLocked();
+            if (ids != null && !ids.isEmpty()) {
+                Iterator<RecoveredEntry> it = lateRecovered.iterator();
+                while (it.hasNext()) {
+                    if (ids.contains(it.next().id)) it.remove();
+                }
+                persistLateRecoveredLocked();
+            }
+            return lateRecovered.size();
         }
     }
 
@@ -1256,10 +1390,18 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     /// slot. Returns true only when this call claimed the purchase
     /// AND the answer actually resolved to JS; false when the
     /// purchase was already answered by someone else (timeout, crash
-    /// guard) or the resolve itself failed, so a caller holding
-    /// already-consumed coins knows JS was never told and must
-    /// persist them for the next restore instead.
+    /// guard) or the resolve itself failed. A coin 'ok' also carries
+    /// the entryId of the lateRecovered entry persisted before this
+    /// resolve: JS grants, records the id in the same save and acks
+    /// it, and until that ack the entry stays persisted — so a false
+    /// return, or the process dying right after a true one, still
+    /// leaves the coins deliverable by the next restore.
     private boolean finishPendingPurchase(String status, long expectedOperationId) {
+        return finishPendingPurchase(status, expectedOperationId, null);
+    }
+
+    private boolean finishPendingPurchase(String status, long expectedOperationId,
+                                          String entryId) {
         PluginCall call;
         long releaseOperationId = 0;
         synchronized (lock) {
@@ -1286,6 +1428,7 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         try {
             JSObject result = new JSObject();
             result.put("status", status);
+            if (entryId != null) result.put("entryId", entryId);
             call.resolve(result);
             delivered = true;
         } catch (Throwable t) {
@@ -1299,6 +1442,20 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     private static JSArray toJsArray(List<String> values) {
         JSArray array = new JSArray();
         for (String value : values) array.put(value);
+        return array;
+    }
+
+    /// Recovered entries as JS sees them: [{ id, productId }, ...].
+    /// The id is what JS records in its save for dedup and acks back
+    /// through ackRecovered once the coins are granted.
+    private static JSArray toJsRecoveredArray(List<RecoveredEntry> entries) {
+        JSArray array = new JSArray();
+        for (RecoveredEntry entry : entries) {
+            JSObject item = new JSObject();
+            item.put("id", entry.id);
+            item.put("productId", entry.sku);
+            array.put(item);
+        }
         return array;
     }
 
