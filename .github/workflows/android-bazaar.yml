@@ -35,12 +35,12 @@ on:
       version_name:
         description: "versionName for the Bazaar build"
         required: false
-        default: "0.2.6"
+        default: "0.2.9"
         type: string
       version_code:
         description: "versionCode for the Bazaar build (must be higher than any uploaded build)"
         required: false
-        default: "9"
+        default: "12"
         type: string
 
 permissions:
