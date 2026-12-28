@@ -165,6 +165,14 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     // answered or its consume chain claimed the answer.
     private Runnable pendingRestoreAbort;
 
+    // Coin SKUs a restore consume confirmed only AFTER that restore's
+    // consume deadline had already resolved it with the recovered list
+    // up to that moment. The slot stays held until that in-flight
+    // consume settles, and its success lands here instead of being
+    // lost: the next restore that resolves reports (and drains) these
+    // as recovered. Guarded by lock.
+    private final List<String> lateRecovered = new ArrayList<>();
+
     private interface ConnectCallback {
         void onConnect(boolean ok);
     }
@@ -300,30 +308,45 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                             finishPendingPurchase("unavailable", operationId);
                             return;
                         }
-                        currentPayment.purchaseProduct(
-                                registry,
-                                new PurchaseRequest(sku, DEVELOPER_PAYLOAD, null),
-                                callback -> {
-                                    callback.purchaseSucceed(info -> {
-                                        onPurchaseSucceeded(info, operationId);
+                        // Final check and sheet opening under the same
+                        // lock that finishPendingPurchase (and the SDK
+                        // crash guard answering through it) claims the
+                        // pending purchase with: the reachability check
+                        // above is slow, and a crash landing between
+                        // the guard at the top and here must not leave
+                        // this runnable opening the sheet of a purchase
+                        // that was already answered. Either the crash
+                        // claims the purchase first and this check
+                        // fails, or the sheet opens first and the crash
+                        // answers a purchase whose sheet is already up.
+                        synchronized (lock) {
+                            if (!isPurchaseRunning(operationId)) return;
+                            if (payment != currentPayment) return;
+                            currentPayment.purchaseProduct(
+                                    registry,
+                                    new PurchaseRequest(sku, DEVELOPER_PAYLOAD, null),
+                                    callback -> {
+                                        callback.purchaseSucceed(info -> {
+                                            onPurchaseSucceeded(info, operationId);
+                                            return Unit.INSTANCE;
+                                        });
+                                        callback.purchaseCanceled(() -> {
+                                            finishPendingPurchase("cancel", operationId);
+                                            return Unit.INSTANCE;
+                                        });
+                                        callback.purchaseFailed(throwable -> {
+                                            Log.e(TAG, "purchaseFailed", throwable);
+                                            finishPendingPurchase("error", operationId);
+                                            return Unit.INSTANCE;
+                                        });
+                                        callback.failedToBeginFlow(throwable -> {
+                                            Log.e(TAG, "failedToBeginFlow", throwable);
+                                            finishPendingPurchase("error", operationId);
+                                            return Unit.INSTANCE;
+                                        });
                                         return Unit.INSTANCE;
                                     });
-                                    callback.purchaseCanceled(() -> {
-                                        finishPendingPurchase("cancel", operationId);
-                                        return Unit.INSTANCE;
-                                    });
-                                    callback.purchaseFailed(throwable -> {
-                                        Log.e(TAG, "purchaseFailed", throwable);
-                                        finishPendingPurchase("error", operationId);
-                                        return Unit.INSTANCE;
-                                    });
-                                    callback.failedToBeginFlow(throwable -> {
-                                        Log.e(TAG, "failedToBeginFlow", throwable);
-                                        finishPendingPurchase("error", operationId);
-                                        return Unit.INSTANCE;
-                                    });
-                                    return Unit.INSTANCE;
-                                });
+                        }
                     } catch (Throwable t) {
                         Log.e(TAG, "purchaseProduct failed", t);
                         finishPendingPurchase("error", operationId);
@@ -428,7 +451,9 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         // nor an abort may answer, because rejecting mid-chain would
         // lose coins already consumed but not yet reported as
         // recovered. The chain answers itself (with its own deadline
-        // in onRestoreFinished), so recovered always reaches JS.
+        // in onRestoreFinished, which resolves the recovered list up
+        // to that moment instead of rejecting), so recovered always
+        // reaches JS.
         final boolean[] answered = {false};
         final boolean[] consuming = {false};
         Runnable timeout = () -> {
@@ -544,43 +569,88 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         // restore sees them and reports them. Claim `consuming`
         // atomically with that check, so the timeout/abort cannot
         // answer in between and strand a half-consumed chain either.
-        Runnable consumeDeadline = () -> {
+        // Chain state, all guarded by lock: `recovered` grows only in
+        // a consume callback, `inFlight` says a consume is inside the
+        // SDK right now, and `deadlinePassed` stops the chain after
+        // that consume settles (the rest stay owned in Bazaar for the
+        // next restore).
+        List<String> recovered = new ArrayList<>();
+        boolean[] inFlight = {false};
+        boolean[] deadlinePassed = {false};
+        boolean[] slotReleased = {false};
+        Runnable releaseSlotOnce = () -> {
+            synchronized (lock) {
+                if (slotReleased[0]) return;
+                slotReleased[0] = true;
+            }
+            finishOperation(operationId);
+        };
+        Runnable[] consumeDeadlineRef = new Runnable[1];
+        // Answer exactly once, always by resolving: coins already
+        // consumed are in `recovered` (plus any lateRecovered an
+        // earlier restore left behind), and rejecting here would eat
+        // them unreported. Whoever answers, the slot is released by
+        // the caller only when no consume is in flight.
+        Runnable answerWithRecovered = () -> {
+            List<String> recoveredSnapshot;
             synchronized (lock) {
                 if (answered[0]) return;
                 answered[0] = true;
+                recoveredSnapshot = new ArrayList<>(lateRecovered);
+                lateRecovered.clear();
+                recoveredSnapshot.addAll(recovered);
             }
-            Log.e(TAG, "restore consume timed out");
-            safeReject(call, "purchase query timed out");
-            finishOperation(operationId);
+            mainHandler.removeCallbacks(timeout);
+            if (consumeDeadlineRef[0] != null) {
+                mainHandler.removeCallbacks(consumeDeadlineRef[0]);
+            }
+            try {
+                JSObject result = new JSObject();
+                result.put("owned", toJsArray(owned));
+                result.put("recovered", toJsArray(recoveredSnapshot));
+                call.resolve(result);
+            } catch (Throwable t) {
+                Log.e(TAG, "restore resolve failed", t);
+                safeReject(call, "restore failed");
+            }
         };
+        Runnable consumeDeadline = () -> {
+            boolean consumeInFlight;
+            synchronized (lock) {
+                if (answered[0]) return;
+                deadlinePassed[0] = true;
+                consumeInFlight = inFlight[0];
+            }
+            Log.e(TAG, "restore consume timed out; resolving recovered so far");
+            // Resolve what was recovered up to this moment, never
+            // reject it away. If a consume is still in flight inside
+            // the SDK the slot is NOT freed yet: the chain releases
+            // it when that consume settles, so no next operation
+            // overlaps it, and a late success lands in lateRecovered
+            // for the next restore instead of being lost.
+            answerWithRecovered.run();
+            if (!consumeInFlight) releaseSlotOnce.run();
+        };
+        consumeDeadlineRef[0] = consumeDeadline;
         synchronized (lock) {
             if (answered[0] || consuming[0]) return;
             if (!toConsume.isEmpty()) consuming[0] = true;
         }
         if (!toConsume.isEmpty()) {
             // The query timeout no longer applies; the chain gets its
-            // own deadline so a hung consume still frees the slot.
+            // own deadline so a slow consume still answers JS with
+            // the recovered list up to that moment (see above).
             mainHandler.removeCallbacks(timeout);
             mainHandler.postDelayed(consumeDeadline, RESTORE_TIMEOUT_MS);
         }
-        consumeSequentially(toConsume, 0, new ArrayList<>(), answered, recovered -> {
-            synchronized (lock) {
-                if (answered[0]) return;
-                answered[0] = true;
-            }
-            mainHandler.removeCallbacks(timeout);
-            mainHandler.removeCallbacks(consumeDeadline);
-            try {
-                JSObject result = new JSObject();
-                result.put("owned", toJsArray(owned));
-                result.put("recovered", toJsArray(recovered));
-                call.resolve(result);
-            } catch (Throwable t) {
-                Log.e(TAG, "restore resolve failed", t);
-                safeReject(call, "restore failed");
-            }
-            finishOperation(operationId);
-        });
+        consumeSequentially(toConsume, 0, recovered, answered,
+                deadlinePassed, inFlight, chainRecovered -> {
+                    // Chain finished, or stopped after the deadline's
+                    // in-flight consume settled: answer if the deadline
+                    // has not already, and only now free the slot.
+                    answerWithRecovered.run();
+                    releaseSlotOnce.run();
+                });
     }
 
     // ------------------------------------------------------------ internals
@@ -636,24 +706,48 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
 
     private void consumeSequentially(List<PurchaseInfo> queue, int index,
                                      List<String> recovered, boolean[] answered,
+                                     boolean[] deadlinePassed, boolean[] inFlight,
                                      RecoveredDone done) {
-        if (index >= queue.size()) {
+        PurchaseInfo info;
+        synchronized (lock) {
+            // Stop when the queue is done, the deadline passed, or
+            // this restore already answered: consuming more would eat
+            // coins this restore will not report. The rest stay owned
+            // in Bazaar for the next restore to recover. `done` still
+            // runs so the caller can answer/release exactly once.
+            if (answered[0] || deadlinePassed[0] || index >= queue.size()) {
+                info = null;
+            } else {
+                info = queue.get(index);
+                inFlight[0] = true;
+            }
+        }
+        if (info == null) {
             done.onDone(recovered);
             return;
         }
-        // If the consume deadline already answered this restore, stop:
-        // consuming more would eat coins nobody will report. The rest
-        // stay owned in Bazaar for the next restore to recover.
-        synchronized (lock) {
-            if (answered[0]) return;
-        }
-        PurchaseInfo info = queue.get(index);
         consume(info.getPurchaseToken(), consumed -> {
-            // Only a coin purchase Bazaar confirmed consumed is recovered;
-            // a failed consume stays owned in Bazaar and a later restore
-            // retries it, so coins are never granted twice or lost.
-            if (consumed) recovered.add(info.getProductId());
-            consumeSequentially(queue, index + 1, recovered, answered, done);
+            synchronized (lock) {
+                inFlight[0] = false;
+                // Only a coin purchase Bazaar confirmed consumed is
+                // recovered; a failed consume stays owned in Bazaar
+                // and a later restore retries it, so coins are never
+                // granted twice or lost. If the deadline already
+                // resolved this restore while this consume was in
+                // flight, the success goes to lateRecovered: the
+                // next resolving restore reports it, and the slot
+                // (held until now) is freed by the chain stopping
+                // below, never while this consume was in the SDK.
+                if (consumed) {
+                    if (answered[0]) {
+                        lateRecovered.add(info.getProductId());
+                    } else {
+                        recovered.add(info.getProductId());
+                    }
+                }
+            }
+            consumeSequentially(queue, index + 1, recovered, answered,
+                    deadlinePassed, inFlight, done);
         });
     }
 
