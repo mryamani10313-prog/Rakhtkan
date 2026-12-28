@@ -119,6 +119,14 @@ export const state = {
   // Pro and the packs bought from the store (coin bundles are not recorded).
   pro: false,
   purchases: [],
+  // Ids of consumed coin purchases (native lateRecovered entries) whose
+  // coins are already granted in this save. grantProduct records the id
+  // in the SAME save as the coins, before acking it to native; if the
+  // ack is lost (process death) native redelivers the entry and this
+  // list makes that redelivery a no-op instead of a second grant. Ids
+  // are never pruned: an un-acked entry can be redelivered at any later
+  // launch, and each id is only a UUID.
+  grantedEntryIds: [],
   // The daily challenge: today's progress per mission, the missions already
   // paid, whether the chest was opened, and the streak of days with a chest.
   daily: { day: '', progress: {}, done: [], chest: false, streak: 0, last: '' },
@@ -556,6 +564,9 @@ function adopt(saved) {
     ? [...new Set(saved.purchases.filter((id) => typeof id === 'string' && PRODUCTS[id] && isOneTime(id)))]
     : [];
   if (state.pro && !state.purchases.includes('pro')) state.purchases.push('pro');
+  state.grantedEntryIds = Array.isArray(saved.grantedEntryIds)
+    ? [...new Set(saved.grantedEntryIds.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= 80))]
+    : [];
   const stats = saved.stats || {};
   state.stats.hunger = clamp(finiteOr(stats.hunger, 72), 0, 100);
   state.stats.clean = clamp(finiteOr(stats.clean, 66), 0, 100);
