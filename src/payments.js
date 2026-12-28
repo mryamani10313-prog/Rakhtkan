@@ -6,13 +6,23 @@
 // to:
 //
 //   RakhtkanBilling.purchase(productId)       // starts the store's payment
-//   window.rakhtkanBillingResult(productId, status)
+//   window.rakhtkanBillingResult(productId, status, entryId)
 //                                             // the app calls back with
-//                                             // 'ok', 'cancel' or 'error'
+//                                             // 'ok', 'cancel' or 'error';
+//                                             // a coin 'ok' also carries
+//                                             // the id of the consumed-
+//                                             // purchase entry native
+//                                             // persisted before answering
+//   RakhtkanBilling.ackRecovered(ids)         // drains granted entries
 //
-// Nothing is granted unless the result is 'ok'.
+// Nothing is granted unless the result is 'ok'. A granted entry id is
+// recorded in the same save as the grant and then acked; native drains
+// the entry only on that ack, so dying between the native answer and
+// the grant redelivers it next launch, and dying between grant+save
+// and ack redelivers it as a deduped no-op. Neither window loses or
+// doubles the paid coins.
 
-import { state, save, addCoins } from './state.js';
+import { state, save } from './state.js';
 import { PRODUCTS, isOneTime } from './products.js';
 import { recordPurchase } from './parentReport.js';
 
@@ -74,30 +84,44 @@ export function hasProduct(id) {
   return state.purchases.includes(id);
 }
 
-/// Asks the payment service to charge for a product. Resolves 'ok',
-/// 'cancel', 'unavailable' (store app missing), 'unavailable-service'
-/// (store installed, billing service broken) or 'error'; never rejects.
+/// Asks the payment service to charge for a product. Resolves
+/// { status, entryId }: status is 'ok', 'cancel', 'unavailable' (store
+/// app missing), 'unavailable-service' (store installed, billing
+/// service broken) or 'error'; entryId is the id of the consumed-coin
+/// entry native persisted before answering a coin 'ok' (null
+/// otherwise). Never rejects. On 'ok' the caller grants with
+/// grantProduct(id, entryId) and then acks via ackRecoveredEntries —
+/// until that ack native keeps the entry and redelivers it on the
+/// next restore, so a death anywhere in between loses nothing.
 export function purchase(id) {
-  if (!PRODUCTS[id]) return Promise.resolve('error');
+  if (!PRODUCTS[id]) return Promise.resolve({ status: 'error', entryId: null });
   const native = bridge();
-  if (!native) return Promise.resolve('unavailable');
+  if (!native) return Promise.resolve({ status: 'unavailable', entryId: null });
 
   return new Promise((resolve) => {
     let done = false;
-    const finish = (status) => {
+    const finish = (status, entryId) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       delete window.rakhtkanBillingResult;
-      resolve(status === 'ok' || status === 'cancel' || status === 'unavailable'
-        || status === 'unavailable-service' ? status : 'error');
+      const ok = status === 'ok' || status === 'cancel' || status === 'unavailable'
+        || status === 'unavailable-service';
+      resolve({
+        status: ok ? status : 'error',
+        // An entry id only ever rides a coin 'ok'; anything else
+        // leaves the entry un-acked for the next restore.
+        entryId: status === 'ok' && typeof entryId === 'string' && entryId ? entryId : null,
+      });
     };
     // The native side answers with its own timeout too; this is the last
-    // line of defence so the store can never hang on a dead bridge.
+    // line of defence so the store can never hang on a dead bridge. A
+    // native answer arriving after this timeout finds no callback and
+    // its entry stays un-acked, so the next restore still delivers it.
     const timer = setTimeout(() => finish('error'), 320000);
     if (typeof timer.unref === 'function') timer.unref();
-    window.rakhtkanBillingResult = (productId, status) => {
-      if (productId === id) finish(status);
+    window.rakhtkanBillingResult = (productId, status, entryId) => {
+      if (productId === id) finish(status, entryId);
     };
     try {
       native.purchase(id);
@@ -107,26 +131,89 @@ export function purchase(id) {
   });
 }
 
-/// Gives a paid product to the player. Returns false for an unknown product or
-/// a one-time product already owned; nothing changes then.
-export function grantProduct(id) {
+/// True when this consumed-purchase entry's grant is already recorded
+/// in the persisted save: redelivering it must grant nothing, only
+/// ack again. The persisted save is checked, not just memory, so an
+/// ack is never sent for a grant whose save write failed (full or
+/// blocked storage): the entry then stays un-acked native-side and
+/// is redelivered instead of being drained unrecorded.
+export function hasGrantedEntry(entryId) {
+  if (typeof entryId !== 'string' || entryId === ''
+    || !state.grantedEntryIds.includes(entryId)) return false;
+  try {
+    const saved = JSON.parse(localStorage.getItem('rakhtkan-save-v2') || 'null');
+    return !!saved && Array.isArray(saved.grantedEntryIds)
+      && saved.grantedEntryIds.includes(entryId);
+  } catch (error) {
+    return false;
+  }
+}
+
+/// Tells native these entries are granted and recorded, so it drains
+/// them and never redelivers. Fire-and-forget: if the ack is lost
+/// (process death, bridge gone) native redelivers and hasGrantedEntry
+/// makes that a no-op that acks again. A bridge without ack support
+/// (the Myket plugin, whose recovered entries carry no ids) is a
+/// no-op here.
+export function ackRecoveredEntries(ids) {
+  const list = (Array.isArray(ids) ? ids : []).filter(
+    (id) => typeof id === 'string' && id !== '');
+  if (!list.length) return;
+  const native = typeof window !== 'undefined' ? window.RakhtkanBilling : null;
+  if (!native || typeof native.ackRecovered !== 'function') return;
+  try {
+    const answer = native.ackRecovered(list);
+    if (answer && typeof answer.catch === 'function') answer.catch(() => {});
+  } catch (error) {
+    // Lost ack: redelivery + dedup covers it (see above).
+  }
+}
+
+/// Gives a paid product to the player. Returns false for an unknown
+/// product, a one-time product already owned, or an entry already
+/// granted (deduped redelivery). When entryId is given it is recorded
+/// in the SAME save as the grant itself — one write carrying both the
+/// coins/product and the id — so there is no death window where the
+/// grant is saved but the id is not (which would double-grant on
+/// redelivery) or the id is saved but the grant is not (which would
+/// lose the coins). The caller acks the id after this returns; until
+/// then native keeps the entry for redelivery.
+export function grantProduct(id, entryId = null) {
   const product = PRODUCTS[id];
   if (!product) return false;
-  if (isOneTime(id) && hasProduct(id)) return false;
-
-  recordPurchase(id);
-  if (product.kind === 'coins') {
-    addCoins(product.coins);
-    return true;
+  // Dedup on memory (this session may hold a grant whose save write
+  // failed; granting again would double it). Acking, by contrast,
+  // waits for the persisted save — see hasGrantedEntry.
+  if (typeof entryId === 'string' && entryId !== ''
+    && state.grantedEntryIds.includes(entryId)) return false;
+  const recordEntry = typeof entryId === 'string' && entryId !== '';
+  if (isOneTime(id) && hasProduct(id)) {
+    // Already in the save, so the entry is fulfilled: record its id
+    // (same save) so the caller's ack can drain it instead of native
+    // redelivering it forever.
+    if (recordEntry) {
+      state.grantedEntryIds.push(entryId);
+      save();
+    }
+    return false;
   }
-  if (product.kind === 'pro') {
+
+  if (product.kind === 'coins') {
+    state.coins = Math.max(0, state.coins + product.coins);
+  } else if (product.kind === 'pro') {
     state.pro = true;
+    if (!state.purchases.includes(id)) state.purchases.push(id);
   } else {
     for (const itemId of product.items) {
       if (!state.owned.includes(itemId)) state.owned.push(itemId);
     }
+    if (!state.purchases.includes(id)) state.purchases.push(id);
   }
-  if (!state.purchases.includes(id)) state.purchases.push(id);
+  if (recordEntry) state.grantedEntryIds.push(entryId);
   save();
+  // After the save, so the parent report never claims a purchase the
+  // save does not hold; dying in between only misses a report line,
+  // and the dedup above stops a duplicate line on redelivery.
+  recordPurchase(id);
   return true;
 }
