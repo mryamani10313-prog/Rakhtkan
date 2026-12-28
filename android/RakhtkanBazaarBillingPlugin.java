@@ -162,7 +162,7 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     // Abort hook for the restore currently holding the operation slot, so
     // a Poolakey background crash frees the slot at once instead of
     // leaving it stuck until the restore timeout. No-op once restore
-    // answered.
+    // answered or its consume chain claimed the answer.
     private Runnable pendingRestoreAbort;
 
     private interface ConnectCallback {
@@ -246,8 +246,27 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         }
     }
 
+    /// True only while this exact purchase is still the pending one AND
+    /// still holds the operation slot. A connect callback can arrive
+    /// after its purchase was already answered (SDK crash, timeout)
+    /// and a newer purchase is pending/running with a fresh Payment;
+    /// such a stale callback must be a no-op, never arm a timeout or
+    /// open the answered purchase's sheet on the new connection.
+    private boolean isPurchaseRunning(long operationId) {
+        synchronized (lock) {
+            return pendingPurchaseCall != null
+                    && pendingPurchaseOperationId == operationId
+                    && runningOperationId == operationId;
+        }
+    }
+
     private void startPurchase(String sku, long operationId) {
         ensureConnected(ok -> {
+            // Pinned to this purchase's operation id: if it is no
+            // longer pending and running, this callback is stale and
+            // must not touch the timeout, the sheet, or a newer
+            // purchase that replaced it.
+            if (!isPurchaseRunning(operationId)) return;
             try {
                 Activity activity = getActivity();
                 Payment currentPayment;
@@ -265,9 +284,18 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 armPurchaseTimeout(operationId);
                 runOnUi(() -> {
                     try {
-                        // Re-check at the last moment (Bazaar may have
-                        // been removed/disabled while queued/connecting):
-                        // never hand Poolakey a purchase it cannot serve.
+                        // Re-check at the last moment: this purchase may
+                        // have been answered (crash/timeout) while this
+                        // runnable waited for the UI thread, and a newer
+                        // purchase may already be pending on a fresh
+                        // Payment. A stale runnable opens no sheet.
+                        if (!isPurchaseRunning(operationId)) return;
+                        synchronized (lock) {
+                            if (payment != currentPayment) return;
+                        }
+                        // Bazaar may have been removed/disabled while
+                        // queued/connecting: never hand Poolakey a
+                        // purchase it cannot serve.
                         if (!isBazaarBillingReachable()) {
                             finishPendingPurchase("unavailable", operationId);
                             return;
@@ -395,10 +423,17 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     private void startRestore(PluginCall call, long operationId) {
         // Answer exactly once, whatever the SDK does, and always free the
         // operation slot so a later purchase is never stuck behind us.
+        // `consuming` is claimed once the query succeeded and the
+        // consumable chain starts: from then on neither this timeout
+        // nor an abort may answer, because rejecting mid-chain would
+        // lose coins already consumed but not yet reported as
+        // recovered. The chain answers itself (with its own deadline
+        // in onRestoreFinished), so recovered always reaches JS.
         final boolean[] answered = {false};
+        final boolean[] consuming = {false};
         Runnable timeout = () -> {
             synchronized (lock) {
-                if (answered[0]) return;
+                if (answered[0] || consuming[0]) return;
                 answered[0] = true;
             }
             Log.e(TAG, "restore timed out");
@@ -409,7 +444,7 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
         synchronized (lock) {
             pendingRestoreAbort = () -> {
                 synchronized (lock) {
-                    if (answered[0]) return;
+                    if (answered[0] || consuming[0]) return;
                     answered[0] = true;
                 }
                 mainHandler.removeCallbacks(timeout);
@@ -418,6 +453,12 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             };
         }
         ensureConnected(ok -> {
+            // Stale callback: this restore already answered (timeout/
+            // abort) and freed the slot, so querying now would overlap
+            // whatever operation runs next inside the SDK.
+            synchronized (lock) {
+                if (answered[0]) return;
+            }
             try {
                 Payment currentPayment;
                 synchronized (lock) {
@@ -436,7 +477,7 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 currentPayment.getPurchasedProducts(callback -> {
                     callback.querySucceed(purchases -> {
                         try {
-                            onRestoreFinished(call, purchases, answered, timeout, operationId);
+                            onRestoreFinished(call, purchases, answered, consuming, timeout, operationId);
                         } catch (Throwable t) {
                             Log.e(TAG, "onRestoreFinished failed", t);
                             synchronized (lock) {
@@ -452,7 +493,9 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                     callback.queryFailed(throwable -> {
                         Log.e(TAG, "queryFailed", throwable);
                         synchronized (lock) {
-                            if (answered[0]) return Unit.INSTANCE;
+                            // Once consuming, the chain owns the answer;
+                            // a stray failure must not reject mid-chain.
+                            if (answered[0] || consuming[0]) return Unit.INSTANCE;
                             answered[0] = true;
                         }
                         mainHandler.removeCallbacks(timeout);
@@ -476,7 +519,8 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     }
 
     private void onRestoreFinished(PluginCall call, List<PurchaseInfo> purchases,
-                                   boolean[] answered, Runnable timeout, long operationId) {
+                                   boolean[] answered, boolean[] consuming,
+                                   Runnable timeout, long operationId) {
         List<String> owned = new ArrayList<>();
         List<PurchaseInfo> toConsume = new ArrayList<>();
         if (purchases != null) {
@@ -493,12 +537,39 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
                 }
             }
         }
-        consumeSequentially(toConsume, 0, new ArrayList<>(), recovered -> {
+        // A late query result for a restore that already answered
+        // (timeout/abort rejected it and freed the slot) must consume
+        // NOTHING: the JS side will never hear `recovered`, so the
+        // coins would be eaten unreported. Left unconsumed, the next
+        // restore sees them and reports them. Claim `consuming`
+        // atomically with that check, so the timeout/abort cannot
+        // answer in between and strand a half-consumed chain either.
+        Runnable consumeDeadline = () -> {
+            synchronized (lock) {
+                if (answered[0]) return;
+                answered[0] = true;
+            }
+            Log.e(TAG, "restore consume timed out");
+            safeReject(call, "purchase query timed out");
+            finishOperation(operationId);
+        };
+        synchronized (lock) {
+            if (answered[0] || consuming[0]) return;
+            if (!toConsume.isEmpty()) consuming[0] = true;
+        }
+        if (!toConsume.isEmpty()) {
+            // The query timeout no longer applies; the chain gets its
+            // own deadline so a hung consume still frees the slot.
+            mainHandler.removeCallbacks(timeout);
+            mainHandler.postDelayed(consumeDeadline, RESTORE_TIMEOUT_MS);
+        }
+        consumeSequentially(toConsume, 0, new ArrayList<>(), answered, recovered -> {
             synchronized (lock) {
                 if (answered[0]) return;
                 answered[0] = true;
             }
             mainHandler.removeCallbacks(timeout);
+            mainHandler.removeCallbacks(consumeDeadline);
             try {
                 JSObject result = new JSObject();
                 result.put("owned", toJsArray(owned));
@@ -564,10 +635,17 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     }
 
     private void consumeSequentially(List<PurchaseInfo> queue, int index,
-                                     List<String> recovered, RecoveredDone done) {
+                                     List<String> recovered, boolean[] answered,
+                                     RecoveredDone done) {
         if (index >= queue.size()) {
             done.onDone(recovered);
             return;
+        }
+        // If the consume deadline already answered this restore, stop:
+        // consuming more would eat coins nobody will report. The rest
+        // stay owned in Bazaar for the next restore to recover.
+        synchronized (lock) {
+            if (answered[0]) return;
         }
         PurchaseInfo info = queue.get(index);
         consume(info.getPurchaseToken(), consumed -> {
@@ -575,7 +653,7 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
             // a failed consume stays owned in Bazaar and a later restore
             // retries it, so coins are never granted twice or lost.
             if (consumed) recovered.add(info.getProductId());
-            consumeSequentially(queue, index + 1, recovered, done);
+            consumeSequentially(queue, index + 1, recovered, answered, done);
         });
     }
 
@@ -906,16 +984,26 @@ public class RakhtkanBazaarBillingPlugin extends Plugin {
     }
 
     private void armPurchaseTimeout(long operationId) {
-        disarmPurchaseTimeout();
         Runnable timeout = () -> {
             Log.e(TAG, "purchase timed out");
             // A payment completed after this is recovered by restore()
             // on the next launch; freeing the slot beats hanging forever.
             finishPendingPurchase("error", operationId);
         };
+        Runnable previous;
         synchronized (lock) {
+            // Only the purchase still pending and running may arm (or
+            // disarm) a timeout; a stale arming must not cancel a
+            // newer purchase's timeout.
+            if (pendingPurchaseCall == null
+                    || pendingPurchaseOperationId != operationId
+                    || runningOperationId != operationId) {
+                return;
+            }
+            previous = purchaseTimeout;
             purchaseTimeout = timeout;
         }
+        if (previous != null) mainHandler.removeCallbacks(previous);
         mainHandler.postDelayed(timeout, PURCHASE_TIMEOUT_MS);
     }
 
