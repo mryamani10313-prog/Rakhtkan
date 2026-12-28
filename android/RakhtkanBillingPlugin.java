@@ -42,7 +42,18 @@
 //     the Myket app is usable AND its billing service or broadcast
 //     receiver actually resolves; otherwise purchase answers
 //     'unavailable' (JS shows the Persian install message) and restore
-//     answers empty, without touching the SDK. A narrow uncaught-
+//     answers empty, without touching the SDK. If Myket is present but
+//     both in-app tiers fail at runtime, the SDK still falls to web —
+//     but its init queries the same hardcoded-Chrome custom-tab intent
+//     and reports setup failure gracefully when Chrome does not
+//     resolve, so that path errors instead of crashing; only Chrome
+//     vanishing between init and launch remains a (main-thread) crash
+//     window. Removing CustomTabLauncherActivity from the manifest
+//     would NOT close it: MyketWebPayment.startWebPayment$lambda$21
+//     startActivity()s that explicit component on the main thread
+//     (RequestExecutor postToMain) with no try/catch, so a removed
+//     activity is itself an ActivityNotFoundException force-close.
+//     A narrow uncaught-
 //     exception guard also keeps SDK background threads (inventory /
 //     consume, which catch only IabException inside the SDK) from
 //     killing the process; main-thread exceptions are never swallowed.
@@ -139,6 +150,11 @@ public class RakhtkanBillingPlugin extends Plugin {
     private String pendingPurchaseSku;
     private Runnable purchaseTimeout;
     private boolean purchaseHoldsOperation = false;
+
+    // Abort hook for the restore currently holding the operation slot, so
+    // an SDK background crash frees the slot at once instead of leaving
+    // it stuck until the restore timeout. No-op once restore answered.
+    private Runnable pendingRestoreAbort;
 
     private interface SetupCallback {
         void onSetup(boolean ok);
@@ -274,6 +290,17 @@ public class RakhtkanBillingPlugin extends Plugin {
             finishOperation();
         };
         mainHandler.postDelayed(timeout, RESTORE_TIMEOUT_MS);
+        synchronized (lock) {
+            pendingRestoreAbort = () -> {
+                synchronized (lock) {
+                    if (answered[0]) return;
+                    answered[0] = true;
+                }
+                mainHandler.removeCallbacks(timeout);
+                safeReject(call, "inventory query failed");
+                finishOperation();
+            };
+        }
         ensureSetup(ok -> {
             try {
                 IabHelper currentHelper;
@@ -435,6 +462,20 @@ public class RakhtkanBillingPlugin extends Plugin {
                 // Disposing after a crash must not crash us again.
             }
         }
+        // Free a restore stuck behind the crashed SDK thread now, not
+        // at its 60s timeout. No-op if that restore already answered.
+        Runnable abort;
+        synchronized (lock) {
+            abort = pendingRestoreAbort;
+            pendingRestoreAbort = null;
+        }
+        if (abort != null) {
+            try {
+                abort.run();
+            } catch (Throwable t) {
+                Log.e(TAG, "restore abort after SDK crash failed", t);
+            }
+        }
         finishPendingPurchase("error");
     }
 
@@ -473,6 +514,31 @@ public class RakhtkanBillingPlugin extends Plugin {
     /// null/dead helper. A failed setup is fully reset, so the next
     /// purchase retries from scratch instead of reusing a broken helper.
     private void ensureSetup(SetupCallback callback) {
+        // A setup that succeeded earlier proves nothing now: Myket may
+        // have been removed/disabled mid-session, and a queued purchase
+        // must not slip past the reachability gate on a stale ok.
+        boolean staleSetup;
+        synchronized (lock) {
+            staleSetup = setupDone && helper != null;
+        }
+        if (staleSetup && !isMyketBillingReachable()) {
+            IabHelper deadHelper;
+            synchronized (lock) {
+                deadHelper = helper;
+                helper = null;
+                setupDone = false;
+                setupGeneration++;
+            }
+            if (deadHelper != null) {
+                try {
+                    deadHelper.dispose();
+                } catch (Throwable ignored) {
+                    // Disposing a stale helper must not crash us.
+                }
+            }
+            runOnUi(() -> callback.onSetup(false));
+            return;
+        }
         final int generation;
         synchronized (lock) {
             if (setupDone && helper != null) {
