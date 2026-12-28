@@ -28,9 +28,24 @@
 //     Chrome custom tab that crashes when Chrome is absent/disabled.
 //     So every entry point and every callback here catches Throwable and
 //     answers 'error'/'unavailable' instead, operations are serialized
-//     (restore and purchase never overlap inside the SDK), setup and
-//     purchase have timeouts, and a purchase is refused up front with
-//     'unavailable' when neither Myket nor Chrome is usable.
+//     (restore and purchase never overlap inside the SDK), and setup and
+//     purchase have timeouts.
+//   - 0.2.8: the SDK web fallback is never entered at all. Bytecode of
+//     billing 2.3 (read from our own 0.2.5 APK) shows startSetup picks
+//     the web scenario whenever the Myket app is missing, and also when
+//     the IPC service and the broadcast channel both fail; that scenario
+//     ends in CustomTabLauncherActivity.onCreate calling
+//     startActivityForResult on a hardcoded com.android.chrome custom
+//     tab with NO try/catch — an unresolvable Chrome is an instant
+//     force-close outside this plugin's call stack, and the 0.2.5 guard
+//     (package enabled?) did not cover it. So setup only starts when
+//     the Myket app is usable AND its billing service or broadcast
+//     receiver actually resolves; otherwise purchase answers
+//     'unavailable' (JS shows the Persian install message) and restore
+//     answers empty, without touching the SDK. A narrow uncaught-
+//     exception guard also keeps SDK background threads (inventory /
+//     consume, which catch only IabException inside the SDK) from
+//     killing the process; main-thread exceptions are never swallowed.
 //
 // The RSA public key below is a PUBLIC key: it ships in the app on purpose
 // (Myket verifies purchase signatures against it) and is not a secret.
@@ -38,7 +53,11 @@
 package __PACKAGE__;
 
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -73,7 +92,13 @@ public class RakhtkanBillingPlugin extends Plugin {
 
     private static final String DEVELOPER_PAYLOAD = "rakhtkan-v1";
     private static final String MYKET_PACKAGE = "ir.mservices.market";
-    private static final String CHROME_PACKAGE = "com.android.chrome";
+    // The SDK's tier-1 (IPC service) and tier-2 (broadcast) endpoints in
+    // the Myket app, from the official docs / SDK 2.3 defaults. Setup is
+    // only allowed when at least one of them resolves (see header note).
+    private static final String MYKET_BIND_ACTION =
+            "ir.mservices.market.InAppBillingService.BIND";
+    private static final String MYKET_RECEIVER_CLASS =
+            "ir.mservices.market.receivers.InAppBillingReceiver";
 
     // Must match the SKUs created in the Myket panel, exactly (case-sensitive).
     private static final List<String> SKUS = Arrays.asList(
@@ -155,10 +180,13 @@ public class RakhtkanBillingPlugin extends Plugin {
                 pendingPurchaseSku = sku;
             }
             call.setKeepAlive(true);
-            // Neither Myket nor Chrome usable: the SDK would fall back to
-            // web payment and crash opening its hardcoded-Chrome custom
-            // tab. Refuse politely instead; JS shows a Persian message.
-            if (!isPackageUsable(MYKET_PACKAGE) && !isPackageUsable(CHROME_PACKAGE)) {
+            installSdkThreadGuard();
+            // Myket app missing/disabled, or neither its billing service
+            // nor its broadcast receiver resolves: the SDK would fall
+            // back to web payment and can force-close opening its
+            // hardcoded-Chrome custom tab (see header note). Never enter
+            // the SDK in that state; JS shows a Persian install message.
+            if (!isMyketBillingReachable()) {
                 finishPendingPurchase("unavailable");
                 return;
             }
@@ -213,6 +241,18 @@ public class RakhtkanBillingPlugin extends Plugin {
     public void restore(PluginCall call) {
         try {
             call.setKeepAlive(true);
+            installSdkThreadGuard();
+            // Same gate as purchase: with no reachable Myket billing the
+            // SDK must not even start setup (it would pick the web
+            // scenario). Nothing can be owned without the Myket app, so
+            // an empty restore is the honest answer.
+            if (!isMyketBillingReachable()) {
+                JSObject result = new JSObject();
+                result.put("owned", new JSArray());
+                result.put("recovered", new JSArray());
+                call.resolve(result);
+                return;
+            }
             enqueueOperation(() -> startRestore(call));
         } catch (Throwable t) {
             Log.e(TAG, "restore failed", t);
@@ -290,6 +330,114 @@ public class RakhtkanBillingPlugin extends Plugin {
         }
     }
 
+    /// True only when the SDK can stay on its in-app tiers: the Myket
+    /// app is installed/enabled AND its billing service or broadcast
+    /// receiver actually resolves. Anything else means startSetup would
+    /// fall through to the crash-prone web scenario (see header note),
+    /// so callers must not touch the SDK. Package visibility for these
+    /// queries comes from the <queries> block patch-billing.py injects.
+    private boolean isMyketBillingReachable() {
+        try {
+            if (!isPackageUsable(MYKET_PACKAGE)) return false;
+            Context context = getContext();
+            if (context == null) return false;
+            PackageManager pm = context.getPackageManager();
+            Intent bind = new Intent(MYKET_BIND_ACTION);
+            bind.setPackage(MYKET_PACKAGE);
+            List<ResolveInfo> services = pm.queryIntentServices(bind, 0);
+            if (services != null && !services.isEmpty()) return true;
+            try {
+                pm.getReceiverInfo(
+                        new ComponentName(MYKET_PACKAGE, MYKET_RECEIVER_CLASS), 0);
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Myket reachability check failed", t);
+            return false;
+        }
+    }
+
+    // ------------------------------------------------- SDK thread guard
+    //
+    // The SDK runs inventory/consume on its own threads and catches only
+    // IabException there; any other throw (NPE, ClassCastException from
+    // an unexpected RESPONSE_CODE type, ...) is uncaught and kills the
+    // whole process — a force-close no try/catch here can reach. This
+    // guard swallows ONLY background-thread exceptions whose stack runs
+    // through the Myket SDK, answers any pending purchase 'error' and
+    // resets setup so the next attempt starts clean. Everything else,
+    // including every main-thread exception, goes to the previous
+    // handler unchanged.
+    private static volatile boolean sdkGuardInstalled = false;
+    private static volatile RakhtkanBillingPlugin sdkGuardOwner;
+
+    private void installSdkThreadGuard() {
+        sdkGuardOwner = this;
+        if (sdkGuardInstalled) return;
+        synchronized (RakhtkanBillingPlugin.class) {
+            if (sdkGuardInstalled) return;
+            Thread.UncaughtExceptionHandler previous =
+                    Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+                if (thread != Looper.getMainLooper().getThread()
+                        && isSdkCrash(error)) {
+                    Log.e(TAG, "swallowed Myket SDK background crash", error);
+                    RakhtkanBillingPlugin owner = sdkGuardOwner;
+                    if (owner != null) owner.onSdkBackgroundCrash();
+                    return;
+                }
+                if (previous != null) {
+                    previous.uncaughtException(thread, error);
+                }
+            });
+            sdkGuardInstalled = true;
+        }
+    }
+
+    private static boolean isSdkCrash(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            for (StackTraceElement frame : t.getStackTrace()) {
+                if (frame.getClassName().startsWith("ir.myket.billingclient")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void onSdkBackgroundCrash() {
+        IabHelper deadHelper;
+        List<SetupCallback> waiting;
+        synchronized (lock) {
+            deadHelper = helper;
+            helper = null;
+            setupDone = false;
+            setupStarted = false;
+            setupGeneration++;
+            waiting = new ArrayList<>(waitingForSetup);
+            waitingForSetup.clear();
+        }
+        for (SetupCallback callback : waiting) {
+            runOnUi(() -> {
+                try {
+                    callback.onSetup(false);
+                } catch (Throwable t) {
+                    Log.e(TAG, "setup waiter failed after SDK crash", t);
+                }
+            });
+        }
+        if (deadHelper != null) {
+            try {
+                deadHelper.dispose();
+            } catch (Throwable ignored) {
+                // Disposing after a crash must not crash us again.
+            }
+        }
+        finishPendingPurchase("error");
+    }
+
     /// Runs operations one at a time, in arrival order.
     private void enqueueOperation(Runnable operation) {
         synchronized (lock) {
@@ -339,6 +487,14 @@ public class RakhtkanBillingPlugin extends Plugin {
         Runnable timeout = () -> completeSetup(generation, false, "setup timed out");
         mainHandler.postDelayed(timeout, SETUP_TIMEOUT_MS);
         try {
+            // Re-check at setup time (Myket may have been removed since
+            // the purchase/restore gate): never let startSetup pick the
+            // web scenario.
+            if (!isMyketBillingReachable()) {
+                mainHandler.removeCallbacks(timeout);
+                completeSetup(generation, false, "Myket billing not reachable");
+                return;
+            }
             Context context = getContext();
             if (context == null) {
                 mainHandler.removeCallbacks(timeout);
